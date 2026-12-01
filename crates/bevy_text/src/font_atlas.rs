@@ -15,6 +15,26 @@ const GLYPH_ATLAS_PADDING: u32 = 2;
 pub struct GlyphCacheKey {
     /// Id used to look up the glyph
     pub glyph_id: u16,
+    phase: [u8; 2],
+}
+
+impl GlyphCacheKey {
+    /// Selects the glyph rasterized at an integer pixel origin.
+    pub const fn new(glyph_id: u16) -> Self {
+        Self { glyph_id, phase: [0; 2] }
+    }
+
+    /// Returns the mask key and integer anchor for a quarter-pixel position.
+    pub(crate) fn positioned(glyph_id: u16, position: Vec2) -> (Self, Vec2) {
+        let steps = (position * 4.0).round();
+        let anchor = (steps * 0.25).floor();
+        let phase = steps - anchor * 4.0;
+        (Self { glyph_id, phase: [phase.x as u8, phase.y as u8] }, anchor)
+    }
+
+    fn offset(self) -> swash::zeno::Vector {
+        swash::zeno::Vector::new(self.phase[0] as f32 * 0.25, self.phase[1] as f32 * 0.25)
+    }
 }
 
 /// Rasterized glyphs are cached, stored in, and retrieved from, a `FontAtlas`.
@@ -134,7 +154,7 @@ impl core::fmt::Debug for FontAtlas {
     }
 }
 
-/// Adds the given subpixel-offset glyph to the given font atlases
+/// Adds a glyph rasterized at an integer pixel origin to the font atlases.
 pub fn add_glyph_to_atlas(
     font_atlases: &mut Vec<FontAtlas>,
     textures: &mut Assets<Image>,
@@ -142,12 +162,21 @@ pub fn add_glyph_to_atlas(
     font_smoothing: FontSmoothing,
     glyph_id: u16,
 ) -> Result<GlyphAtlasInfo, TextError> {
-    let (glyph_texture, offset, is_alpha_mask) =
-        get_outlined_glyph_texture(scaler, glyph_id, font_smoothing)?;
+    add_positioned_glyph_to_atlas(font_atlases, textures, scaler, font_smoothing, GlyphCacheKey::new(glyph_id))
+}
+
+pub(crate) fn add_positioned_glyph_to_atlas(
+    font_atlases: &mut Vec<FontAtlas>,
+    textures: &mut Assets<Image>,
+    scaler: &mut Scaler,
+    font_smoothing: FontSmoothing,
+    key: GlyphCacheKey,
+) -> Result<GlyphAtlasInfo, TextError> {
+    let (glyph_texture, offset, is_alpha_mask) = rasterize_glyph(scaler, key, font_smoothing)?;
     let mut add_char_to_font_atlas = |atlas: &mut FontAtlas| -> Result<(), TextError> {
         atlas.add_glyph(
             textures,
-            GlyphCacheKey { glyph_id },
+            key,
             &glyph_texture,
             offset,
             is_alpha_mask,
@@ -174,7 +203,7 @@ pub fn add_glyph_to_atlas(
 
         new_atlas.add_glyph(
             textures,
-            GlyphCacheKey { glyph_id },
+            key,
             &glyph_texture,
             offset,
             is_alpha_mask,
@@ -183,18 +212,26 @@ pub fn add_glyph_to_atlas(
         font_atlases.push(new_atlas);
     }
 
-    get_glyph_atlas_info(font_atlases, GlyphCacheKey { glyph_id })
+    get_glyph_atlas_info(font_atlases, key)
         .ok_or(TextError::InconsistentAtlasState)
 }
 
-/// Get the texture of the glyph as a rendered image, and its offset
+/// Get the rasterized glyph at an integer pixel origin and its bearing.
+pub fn get_outlined_glyph_texture(
+    scaler: &mut Scaler,
+    glyph_id: u16,
+    font_smoothing: FontSmoothing,
+) -> Result<(Image, Vec2, bool), TextError> {
+    rasterize_glyph(scaler, GlyphCacheKey::new(glyph_id), font_smoothing)
+}
+
 #[expect(
     clippy::identity_op,
     reason = "Alignment improves clarity during RGBA operations."
 )]
-pub fn get_outlined_glyph_texture(
+fn rasterize_glyph(
     scaler: &mut Scaler,
-    glyph_id: u16,
+    key: GlyphCacheKey,
     font_smoothing: FontSmoothing,
 ) -> Result<(Image, Vec2, bool), TextError> {
     let image = swash::scale::Render::new(&[
@@ -203,8 +240,9 @@ pub fn get_outlined_glyph_texture(
         swash::scale::Source::Outline,
     ])
     .format(swash::zeno::Format::Alpha)
-    .render(scaler, glyph_id)
-    .ok_or(TextError::FailedToGetGlyphImage(glyph_id))?;
+    .offset(key.offset())
+    .render(scaler, key.glyph_id)
+    .ok_or(TextError::FailedToGetGlyphImage(key.glyph_id))?;
 
     let left = image.placement.left;
     let top = image.placement.top;
@@ -280,6 +318,37 @@ pub fn get_glyph_atlas_info(
 mod allocation_regression_tests {
     use super::*;
     use swash::{scale::ScaleContext, FontRef};
+
+    #[test]
+    fn fractional_phases_rasterize_distinct_masks_and_wrap_at_pixel_boundaries() {
+        let font = FontRef::from_index(include_bytes!("FiraMono-subset.ttf"), 0).unwrap();
+        let glyph = font.charmap().map('M');
+        let origin = GlyphCacheKey::new(glyph);
+        let (half, anchor) = GlyphCacheKey::positioned(glyph, Vec2::new(11.5, -1.0));
+        assert_eq!(anchor, Vec2::new(11.0, -1.0));
+        assert_eq!(half.offset().x, 0.5);
+        assert_eq!(
+            GlyphCacheKey::positioned(glyph, Vec2::new(-0.06, 2.94)),
+            (origin, Vec2::new(0.0, 3.0)),
+        );
+
+        let mut scale_context = ScaleContext::new();
+        let mut scaler = scale_context.builder(font).size(14.0).hint(true).build();
+        let (a, _, _) = rasterize_glyph(&mut scaler, origin, FontSmoothing::AntiAliased).unwrap();
+        let (b, _, _) = rasterize_glyph(&mut scaler, half, FontSmoothing::AntiAliased).unwrap();
+        assert_ne!(a.data, b.data);
+
+        let mut textures = Assets::default();
+        let mut atlases = Vec::new();
+        let a = add_positioned_glyph_to_atlas(
+            &mut atlases, &mut textures, &mut scaler, FontSmoothing::AntiAliased, origin,
+        ).unwrap();
+        let b = add_positioned_glyph_to_atlas(
+            &mut atlases, &mut textures, &mut scaler, FontSmoothing::AntiAliased, half,
+        ).unwrap();
+        assert_ne!(a.rect, b.rect);
+        assert_eq!(get_glyph_atlas_info(&mut atlases, half).unwrap().rect, b.rect);
+    }
 
     // Regression test for https://github.com/bevyengine/bevy/issues/25224.
     // Atlas sizing must account for the padding used when constructing the atlas.

@@ -1,6 +1,6 @@
 use crate::{
     ComputedNode, ComputedUiRenderTargetInfo, ContentSize, FixedMeasure, Measure, MeasureArgs,
-    Node, NodeMeasure,
+    Node, NodeMeasure, UiGlobalTransform,
 };
 use bevy_asset::Assets;
 use bevy_color::Color;
@@ -9,14 +9,14 @@ use bevy_ecs::{
     change_detection::DetectChanges,
     component::Component,
     entity::Entity,
-    query::With,
+    query::{Has, With},
     reflect::ReflectComponent,
     system::{Query, Res, ResMut},
     world::Ref,
 };
 use bevy_image::prelude::*;
 use bevy_log::warn_once;
-use bevy_math::Vec2;
+use bevy_math::{Mat2, Vec2};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_text::{
     ComputedTextBlock, Font, FontAtlasSet, FontCx, FontHinting, LayoutCx, LetterSpacing, LineBreak,
@@ -41,6 +41,7 @@ pub struct TextNodeFlags {
     /// This is cached separately from [`ContentSize`] because the UI layout system moves the
     /// measure from [`ContentSize`] into Taffy's node context.
     no_wrap_measure: Option<Vec2>,
+    raster_origin_phase: Option<Vec2>,
 }
 
 impl Default for TextNodeFlags {
@@ -49,6 +50,7 @@ impl Default for TextNodeFlags {
             needs_measure_fn: true,
             needs_recompute: true,
             no_wrap_measure: None,
+            raster_origin_phase: None,
         }
     }
 }
@@ -65,6 +67,14 @@ impl TextNodeFlags {
         self.no_wrap_measure = None;
     }
 }
+
+/// Opt into quarter-pixel glyph rasterization for unscaled, unrotated UI text.
+///
+/// Instead of filtering a shifted atlas bitmap, this rasterizes the glyph at
+/// its fractional physical-pixel position and draws the resulting mask 1:1.
+#[derive(Component, Clone, Debug, Default, Reflect)]
+#[reflect(Component, Default, Debug)]
+pub struct SubpixelText;
 
 /// The top-level UI text component.
 ///
@@ -397,13 +407,23 @@ pub fn text_system(
         &mut TextNodeFlags,
         &mut ComputedTextBlock,
         Ref<FontHinting>,
+        &UiGlobalTransform,
+        Has<SubpixelText>,
     )>,
     mut scale_cx: ResMut<ScaleCx>,
 ) {
-    for (node, block, mut text_layout_info, mut text_flags, mut computed, hinting) in
+    for (node, block, mut text_layout_info, mut text_flags, mut computed, hinting, transform, subpixel) in
         &mut text_query
     {
-        if node.is_changed() || text_flags.needs_recompute || hinting.is_changed() {
+        let origin_phase = (subpixel && transform.matrix2 == Mat2::IDENTITY).then(|| {
+            let origin = transform.translation + node.content_box().min;
+            origin - origin.floor()
+        });
+        if node.is_changed()
+            || text_flags.needs_recompute
+            || hinting.is_changed()
+            || text_flags.raster_origin_phase != origin_phase
+        {
             // Skip the text node if it is waiting for a new measure func
             if text_flags.needs_measure_fn {
                 continue;
@@ -417,7 +437,7 @@ pub fn text_system(
                 TextBounds::new(content_box_size.x, content_box_size.y)
             };
 
-            match text_pipeline.update_text_layout_info(
+            match text_pipeline.update_text_layout_with_pixel_phase(
                 &mut text_layout_info,
                 &mut font_atlas_set,
                 &mut textures,
@@ -426,6 +446,7 @@ pub fn text_system(
                 physical_node_size,
                 block.justify,
                 *hinting,
+                origin_phase,
             ) {
                 Err(
                     TextError::NoSuchFont
@@ -438,6 +459,7 @@ pub fn text_system(
                 Err(e @ TextError::FailedToGetGlyphImage(_)) => {
                     warn_once!("{e}.");
                     text_flags.needs_recompute = false;
+                    text_flags.raster_origin_phase = origin_phase;
                     text_layout_info.clear();
                 }
                 Err(
@@ -450,6 +472,7 @@ pub fn text_system(
                 }
                 Ok(()) => {
                     text_flags.needs_recompute = false;
+                    text_flags.raster_origin_phase = origin_phase;
                 }
             }
         }

@@ -395,9 +395,7 @@ pub fn update_editable_text_layout(
                                     font_atlas_set.entry(font_atlas_key).or_default();
                                 let Ok(atlas_info) = get_glyph_atlas_info(
                                     font_atlases,
-                                    GlyphCacheKey {
-                                        glyph_id: glyph.id as u16,
-                                    },
+                                    GlyphCacheKey::new(glyph.id as u16),
                                 )
                                 .map(Ok)
                                 .unwrap_or_else(|| {

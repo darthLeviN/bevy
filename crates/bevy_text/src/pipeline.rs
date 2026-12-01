@@ -15,7 +15,8 @@ use parley::{Alignment, AlignmentOptions, Layout, PositionedLayoutItem, StylePro
 use swash::FontRef;
 
 use crate::{
-    add_glyph_to_atlas,
+    font_atlas::add_positioned_glyph_to_atlas,
+    GlyphCacheKey,
     error::TextError,
     get_glyph_atlas_info,
     parley_context::{FontCx, LayoutCx, ScaleCx},
@@ -351,6 +352,26 @@ impl TextPipeline {
         justify: Justify,
         hinting: FontHinting,
     ) -> Result<(), TextError> {
+        self.update_text_layout_with_pixel_phase(
+            layout_info, font_atlas_set, textures, computed, scale_cx, bounds, justify, hinting, None,
+        )
+    }
+
+    /// Like [`Self::update_text_layout_info`], but can rasterize quarter-pixel mask variants.
+    /// `origin_phase` is the fractional screen-pixel position of the text content origin.
+    /// Use only when local text units map 1:1 to physical pixels without rotation.
+    pub fn update_text_layout_with_pixel_phase(
+        &mut self,
+        layout_info: &mut TextLayoutInfo,
+        font_atlas_set: &mut FontAtlasSet,
+        textures: &mut Assets<Image>,
+        computed: &mut ComputedTextBlock,
+        scale_cx: &mut ScaleCx,
+        bounds: TextBounds,
+        justify: Justify,
+        hinting: FontHinting,
+        origin_phase: Option<Vec2>,
+    ) -> Result<(), TextError> {
         computed.needs_rerender = false;
         layout_info.clear();
 
@@ -391,12 +412,18 @@ impl TextPipeline {
                                 continue;
                             };
 
+                            let glyph_pos = Vec2::new(glyph.x, glyph.y);
+                            let (key, quad_origin) = match (font_smoothing, origin_phase) {
+                                (FontSmoothing::AntiAliased, Some(phase)) => {
+                                    let (key, anchor) = GlyphCacheKey::positioned(glyph_id, glyph_pos + phase);
+                                    (key, anchor - phase)
+                                }
+                                (FontSmoothing::AntiAliased, None) => (GlyphCacheKey::new(glyph_id), glyph_pos),
+                                (FontSmoothing::None, _) => (GlyphCacheKey::new(glyph_id), glyph_pos.floor()),
+                            };
                             let font_atlases = font_atlas_set.entry(font_atlas_key).or_default();
 
-                            let atlas_info = match get_glyph_atlas_info(
-                                font_atlases,
-                                crate::GlyphCacheKey { glyph_id },
-                            ) {
+                            let atlas_info = match get_glyph_atlas_info(font_atlases, key) {
                                 Some(info) => info,
                                 None => {
                                     if maybe_scaler.is_none() {
@@ -413,27 +440,20 @@ impl TextPipeline {
                                                 .build(),
                                         );
                                     }
-                                    add_glyph_to_atlas(
+                                    add_positioned_glyph_to_atlas(
                                         font_atlases,
                                         textures,
                                         maybe_scaler.as_mut().unwrap(),
                                         font_smoothing,
-                                        glyph_id,
+                                        key,
                                     )?
                                 }
                             };
 
-                            let glyph_pos = Vec2::new(glyph.x, glyph.y);
                             let size = atlas_info.rect.size();
 
                             layout_info.glyphs.push(PositionedGlyph {
-                                position: size / 2.
-                                    + if font_smoothing == FontSmoothing::None {
-                                        glyph_pos.floor()
-                                    } else {
-                                        glyph_pos
-                                    }
-                                    + atlas_info.offset,
+                                position: size / 2. + quad_origin + atlas_info.offset,
                                 atlas_info,
                                 section_index,
                                 line_index: line_index as u32,
