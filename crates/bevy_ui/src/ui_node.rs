@@ -3335,6 +3335,51 @@ impl From<ShadowStyle> for BoxShadow {
     }
 }
 
+/// Ordered render-only filters applied to this node and its UI descendants.
+///
+/// Filters do not alter layout, visibility propagation, focus, picking, or the
+/// UI hierarchy. Operations are applied in list order to the rendered subtree.
+#[derive(Component, Clone, Debug, Default, PartialEq, Reflect, Deref, DerefMut)]
+#[reflect(Component, PartialEq, Default, Clone)]
+#[cfg_attr(
+    feature = "serialize",
+    derive(serde::Serialize, serde::Deserialize),
+    reflect(Serialize, Deserialize)
+)]
+pub struct UiFilter(pub Vec<UiFilterOperation>);
+
+/// A render-only operation in a [`UiFilter`].
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(PartialEq, Default, Clone)]
+#[cfg_attr(
+    feature = "serialize",
+    derive(serde::Serialize, serde::Deserialize),
+    reflect(Serialize, Deserialize)
+)]
+pub enum UiFilterOperation {
+    /// Draw a blurred shadow from the alpha of the filtered subtree, then draw
+    /// the subtree over it. The third CSS `drop-shadow()` length is a Gaussian
+    /// standard deviation, not a `box-shadow` blur radius.
+    DropShadow {
+        /// Displacement in logical pixels, positive right and down.
+        offset: Vec2,
+        /// Gaussian standard deviation in logical pixels.
+        blur_radius: f32,
+        /// Shadow tint and opacity.
+        color: Color,
+    },
+}
+
+impl Default for UiFilterOperation {
+    fn default() -> Self {
+        Self::DropShadow {
+            offset: Vec2::ZERO,
+            blur_radius: 0.0,
+            color: Color::BLACK,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Reflect)]
 #[reflect(PartialEq, Default, Clone)]
 #[cfg_attr(

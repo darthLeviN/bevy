@@ -295,3 +295,122 @@ fn pick_ui_text_section(
         .get(section_index as usize)
         .map(|e| e.entity)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_camera::{ManualTextureViewHandle, visibility::InheritedVisibility};
+    use bevy_ecs::hierarchy::ChildOf;
+    use bevy_color::Color;
+    use bevy_picking::backend::PointerHits;
+    use bevy_picking::pointer::{Location, PointerId};
+
+    #[derive(Resource, Default)]
+    struct CapturedHits(Vec<PointerHits>);
+
+    fn capture_hits(mut hits: MessageReader<PointerHits>, mut captured: ResMut<CapturedHits>) {
+        captured.0.extend(hits.read().cloned());
+    }
+
+    fn run_backend(
+            pointer_position: Vec2,
+            filter_on_node: bool,
+            filter_on_parent: bool,
+        ) -> (Vec<Entity>, Option<f32>, u32, Entity, Entity) {
+        let mut app = App::new();
+        app.add_message::<PointerHits>()
+            .init_resource::<UiPickingSettings>()
+            .init_resource::<bevy_picking::pointer::PointerMap>()
+            .init_resource::<CapturedHits>()
+            .add_systems(Update, (ui_picking, capture_hits).chain());
+
+        let target = RenderTarget::TextureView(ManualTextureViewHandle(19));
+        let camera = app
+            .world_mut()
+            .spawn((Camera::default(), target.clone()))
+            .id();
+        let pointer_location = Location {
+            target: target.normalize(None).unwrap(),
+            position: pointer_position,
+        };
+        app.world_mut()
+            .spawn((PointerId::Mouse, PointerLocation::new(pointer_location)));
+
+        let parent = app.world_mut().spawn_empty().id();
+        if filter_on_parent {
+            app.world_mut().entity_mut(parent).insert(UiFilter(vec![
+                UiFilterOperation::DropShadow {
+                    offset: Vec2::new(24.0, 18.0),
+                    blur_radius: 8.0,
+                    color: Color::BLACK,
+                },
+            ]));
+        }
+        let mut computed_node = ComputedNode::default();
+        computed_node.size = Vec2::new(40.0, 30.0);
+        let mut node = app.world_mut().spawn((
+            computed_node,
+            UiGlobalTransform::from_xy(100.0, 100.0),
+            InheritedVisibility::VISIBLE,
+            ComputedUiTargetCamera { camera: Some(camera) },
+        ));
+        let node_entity = node.id();
+        node.insert(ChildOf(parent));
+        if filter_on_node {
+            node.insert(UiFilter(vec![UiFilterOperation::DropShadow {
+                offset: Vec2::new(24.0, 18.0),
+                blur_radius: 8.0,
+                color: Color::BLACK,
+            }]));
+        }
+        app.world_mut().insert_resource(UiStack {
+            partition: vec![0..1],
+            uinodes: vec![node_entity],
+        });
+
+        let entity_count = app.world().entities().len();
+        let hierarchy_parent = app.world().get::<ChildOf>(node_entity).unwrap().parent();
+        app.update();
+
+        let captured = app.world().resource::<CapturedHits>();
+        let hit = captured.0.last();
+        let entities = hit
+            .map(|hits| hits.picks.iter().map(|(entity, _)| *entity).collect())
+            .unwrap_or_default();
+        let order = hit.map(|hits| hits.order);
+        (
+            entities,
+            order,
+            entity_count,
+            hierarchy_parent,
+            node_entity,
+        )
+    }
+
+    #[test]
+    fn ui_filter_does_not_change_backend_hits_or_create_hit_targets() {
+        let baseline_inside = run_backend(Vec2::new(100.0, 100.0), false, false);
+        let node_filtered_inside = run_backend(Vec2::new(100.0, 100.0), true, false);
+        let ancestor_filtered_inside = run_backend(Vec2::new(100.0, 100.0), false, true);
+        let baseline_shadow = run_backend(Vec2::new(124.0, 118.0), false, false);
+        let node_filtered_shadow = run_backend(Vec2::new(124.0, 118.0), true, false);
+        let ancestor_filtered_shadow = run_backend(Vec2::new(124.0, 118.0), false, true);
+
+        for filtered in [&node_filtered_inside, &ancestor_filtered_inside] {
+            assert_eq!(filtered.0, baseline_inside.0);
+            assert_eq!(filtered.1, baseline_inside.1);
+            assert_eq!(filtered.2, baseline_inside.2);
+            assert_eq!(filtered.3, baseline_inside.3);
+        }
+        assert_eq!(baseline_inside.0, vec![baseline_inside.4]);
+        assert_eq!(baseline_inside.1, Some(0.5));
+
+        for filtered in [&node_filtered_shadow, &ancestor_filtered_shadow] {
+            assert_eq!(filtered.0, baseline_shadow.0);
+            assert_eq!(filtered.1, baseline_shadow.1);
+            assert_eq!(filtered.2, baseline_shadow.2);
+            assert_eq!(filtered.3, baseline_shadow.3);
+        }
+        assert!(baseline_shadow.0.is_empty());
+    }
+}

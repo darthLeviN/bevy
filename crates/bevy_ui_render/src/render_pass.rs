@@ -50,6 +50,10 @@ pub fn ui_pass(
         return;
     }
 
+    if crate::ui_filter_render::render_filters(world, ui_view_entity, transparent_phase, camera, target, &mut ctx) {
+        return;
+    }
+
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 

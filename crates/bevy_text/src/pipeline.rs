@@ -452,7 +452,7 @@ impl TextPipeline {
                                 - run.metrics().strikethrough_offset,
                             strikethrough_thickness: run.metrics().strikethrough_size,
                             underline_y: glyph_run.baseline() - run.metrics().underline_offset,
-                            underline_thickness: run.metrics().underline_size,
+                            underline_thickness: run.metrics().underline_size.min(layout_info.scale_factor),
                         });
                     }
                     PositionedLayoutItem::InlineBox(inline_box) => {

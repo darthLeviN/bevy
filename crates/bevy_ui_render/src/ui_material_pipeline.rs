@@ -62,12 +62,17 @@ where
             render_app
                 .add_render_command::<TransparentUi, DrawUiMaterial<M>>()
                 .init_resource::<ExtractedUiMaterialNodes<M>>()
+                .init_resource::<ui_filter::ExtractedMaterialBounds>()
                 .init_gpu_resource::<UiMaterialMeta<M>>()
                 .init_gpu_resource::<SpecializedRenderPipelines<UiMaterialPipeline<M>>>()
                 .add_systems(RenderStartup, init_ui_material_pipeline::<M>)
                 .add_systems(
                     ExtractSchedule,
                     extract_ui_material_nodes::<M>.in_set(RenderUiSystems::ExtractBackgrounds),
+                )
+                .add_systems(
+                    ExtractSchedule,
+                    ui_filter::extract_material_bounds::<M>.in_set(RenderUiSystems::ExtractMaterialBounds),
                 )
                 .add_systems(
                     Render,
@@ -501,6 +506,7 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
     view_uniforms: Res<ViewUniforms>,
     globals_buffer: Res<GlobalsBuffer>,
     ui_material_pipeline: Res<UiMaterialPipeline<M>>,
+    filters: Res<ExtractedUiFilters>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     mut previous_len: Local<usize>,
 ) {
@@ -521,9 +527,16 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
         for ui_phase in phases.values_mut() {
             let mut batch_item_index = 0;
             let mut batch_shader_handle = None;
+            let mut batch_main_entity = None;
 
             for item_index in 0..ui_phase.items.len() {
                 let item = &mut ui_phase.items[item_index];
+                let main_entity = item.main_entity().entity();
+                if batch_main_entity
+                    .is_some_and(|previous| !filters.same_group(previous, main_entity))
+                {
+                    batch_shader_handle = None;
+                }
                 if let Some(extracted_uinode) = extracted_uinodes
                     .uinodes
                     .get(&item.main_entity())
@@ -575,6 +588,8 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
                     let clipped_polygon =
                         clip_polygon(extracted_uinode.clip.as_ref(), &polygon, Vec2::lerp);
                     if clipped_polygon.is_empty() {
+                        batch_shader_handle = None;
+                        batch_main_entity = None;
                         continue;
                     }
 
@@ -602,8 +617,10 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
                     index += 3 * (clipped_polygon.len() as u32 - 2);
                     existing_batch.unwrap().1.range.end = index;
                     ui_phase.items[batch_item_index].batch_range_mut().end += 1;
+                    batch_main_entity = Some(main_entity);
                 } else {
                     batch_shader_handle = None;
+                    batch_main_entity = None;
                 }
             }
         }

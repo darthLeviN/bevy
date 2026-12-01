@@ -867,6 +867,8 @@ pub fn prepare_gradient(
                     .get(&item.main_entity())
                     .and_then(|(_, subgradients)| subgradients.get(&item.entity()))
                 {
+                    // Gradient vertices are stored per node and rendered as a single-item draw;
+                    // retain that hard boundary regardless of filter membership.
                     *item.batch_range_mut() = item_index as u32..item_index as u32 + 1;
                     let uinode_rect = gradient.rect;
 

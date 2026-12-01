@@ -1,0 +1,179 @@
+struct Params {
+    color: vec4<f32>,
+    shadow_clip: vec4<f32>,
+    output_clip: vec4<f32>,
+    origin: vec2<f32>,
+    scale: vec2<f32>,
+    sample_size: vec2<f32>,
+    direction: vec2<f32>,
+    coefficients: vec2<f32>,
+    offset: vec2<f32>,
+    support: u32,
+    mode: u32,
+    source_space: u32,
+    backdrop_space: u32,
+};
+
+@group(0) @binding(0) var source_texture: texture_2d<f32>;
+@group(0) @binding(1) var secondary_texture: texture_2d<f32>;
+@group(0) @binding(2) var backdrop_texture: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+@vertex
+fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// Wrench's headless WebRender reference uses llvmpipe. Its RGBA8 texture
+// filter rounds positions to 8 fractional bits and shifts the integer lerp
+// after *each axis* (lp_bld_sample_aos.c and lp_build_lerp_2d). A hardware
+// linear sampler need not use that precision or rounding.
+fn lerp_byte(a: i32, b: i32, fraction: i32) -> i32 {
+    return a + (((b - a) * fraction) >> 8u);
+}
+
+fn alpha_byte(t: texture_2d<f32>, pixel: vec2<i32>) -> i32 {
+    // The padded source task may extend outside the capture texture.
+    if any(pixel < vec2(0)) || any(pixel >= vec2<i32>(textureDimensions(t))) { return 0; }
+    return i32(round(clamp(textureLoad(t, pixel, 0).a, 0.0, 1.0) * 255.0));
+}
+
+fn alpha_row(t: texture_2d<f32>, pixel: vec2<i32>, fraction: i32) -> i32 {
+    let left = alpha_byte(t, pixel);
+    if fraction == 0 { return left; }
+    return lerp_byte(left, alpha_byte(t, pixel + vec2(1, 0)), fraction);
+}
+
+fn sample_alpha(t: texture_2d<f32>, p: vec2<f32>, storage_origin: vec2<i32>) -> f32 {
+    // Clamp to the task, not the backing allocation. This also duplicates the
+    // last reduced texel up to the edge of the shadow's compositing rectangle.
+    let center = clamp(p, vec2(0.5), params.sample_size - 0.5);
+    let fixed = vec2<i32>(round(center * 256.0)) - vec2(128);
+    let pixel = (fixed >> vec2(8u)) + storage_origin;
+    let fraction = fixed & vec2(255);
+    var value = alpha_row(t, pixel, fraction.x);
+    if fraction.y != 0 {
+        value = lerp_byte(value, alpha_row(t, pixel + vec2(0, 1), fraction.x), fraction.y);
+    }
+    return f32(value) / 255.0;
+}
+
+// Paired, bilinearly sampled incremental Gaussian from WebRender's cs_blur.glsl.
+// The initial coefficient is already normalized over the *whole* finite kernel.
+fn blur(p: vec2<f32>) -> f32 {
+    var weight = params.coefficients.x;
+    var ratio = params.coefficients.y;
+    let ratio_step = ratio * ratio;
+    let origin = vec2<i32>(params.origin);
+    var alpha = sample_alpha(source_texture, p, origin) * weight;
+    for (var i = 1u; i <= params.support; i += 2u) {
+        weight *= ratio;
+        ratio *= ratio_step;
+        let first = weight;
+        weight *= ratio;
+        ratio *= ratio_step;
+        let pair = first + weight;
+        if pair == 0.0 { break; }
+        let d = (f32(i) + weight / pair) * params.direction;
+        alpha += (sample_alpha(source_texture, p - d, origin) + sample_alpha(source_texture, p + d, origin)) * pair;
+    }
+    return alpha;
+}
+
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(max(rgb, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055,
+                  rgb * 12.92, rgb <= vec3(0.0031308));
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return select(pow(max((rgb + 0.055) / 1.055, vec3(0.0)), vec3(2.4)),
+                  rgb / 12.92, rgb <= vec3(0.04045));
+}
+
+// The view can explicitly request Oklab instead of linear or encoded sRGB.
+fn oklab_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let roots = vec3(dot(c, vec3(1.0, 0.39633778, 0.21580376)),
+                     dot(c, vec3(1.0, -0.105561346, -0.06385417)),
+                     dot(c, vec3(1.0, -0.08948418, -1.2914855)));
+    let lms = roots * roots * roots;
+    return vec3(dot(lms, vec3(4.0767417, -3.3077116, 0.23096994)),
+                dot(lms, vec3(-1.268438, 2.6097574, -0.34131938)),
+                dot(lms, vec3(-0.0041960863, -0.7034186, 1.7076147)));
+}
+
+fn linear_to_oklab(c: vec3<f32>) -> vec3<f32> {
+    let lms = vec3(dot(c, vec3(0.4122214708, 0.5363325363, 0.0514459929)),
+                   dot(c, vec3(0.2119034982, 0.6806995451, 0.1073969566)),
+                   dot(c, vec3(0.0883024619, 0.2817188376, 0.6299787005)));
+    let roots = sign(lms) * pow(abs(lms), vec3(1.0 / 3.0));
+    return vec3(dot(roots, vec3(0.2104542553, 0.7936177850, -0.0040720468)),
+                dot(roots, vec3(1.9779984951, -2.4285922050, 0.4505937099)),
+                dot(roots, vec3(0.0259040371, 0.7827717662, -0.8086757660)));
+}
+
+// Transfer functions apply to straight RGB, never to premultiplied RGB or alpha.
+fn to_css(p: vec4<f32>, space: u32) -> vec4<f32> {
+    if space == 1u || p.a == 0.0 { return p; }
+    var rgb = p.rgb / p.a;
+    if space == 2u { rgb = oklab_to_linear(rgb); }
+    return vec4(linear_to_srgb(rgb) * p.a, p.a);
+}
+
+fn from_css(p: vec4<f32>, space: u32) -> vec4<f32> {
+    if space == 1u || p.a == 0.0 { return p; }
+    var rgb = srgb_to_linear(p.rgb / p.a);
+    if space == 2u { rgb = linear_to_oklab(rgb); }
+    return vec4(rgb * p.a, p.a);
+}
+
+fn bytes(p: vec4<f32>) -> vec4<u32> {
+    return vec4<u32>(round(clamp(p, vec4(0.0), vec4(1.0)) * 255.0));
+}
+
+// Premultiplied ONE / ONE_MINUS_SRC_ALPHA on the reference RGBA8 target.
+// lp_build_mul_norm scales the destination by the complement of source alpha.
+fn over(fg: vec4<u32>, bg: vec4<u32>) -> vec4<u32> {
+    let product = bg * (255u - fg.a);
+    return min(fg + ((product + (product >> vec4(8u)) + vec4(128u)) >> vec4(8u)), vec4(255u));
+}
+
+@fragment
+fn fragment(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = frag.xy;
+    if params.mode == 0u {
+        return vec4(sample_alpha(source_texture, p * params.scale, vec2<i32>(params.origin)));
+    }
+    if params.mode == 1u {
+        return vec4(blur(p));
+    }
+    let pixel = vec2<i32>(p);
+    let on_backdrop = params.mode == 3u;
+    var backdrop = vec4(0.0);
+    if on_backdrop {
+        backdrop = textureLoad(backdrop_texture, pixel, 0);
+        if any(p < params.output_clip.xy) || any(p >= params.output_clip.zw) { return backdrop; }
+    }
+    let source = textureLoad(source_texture, pixel, 0);
+    if source.a == 1.0 {
+        if on_backdrop && params.source_space == params.backdrop_space { return source; }
+        let fg = to_css(source, params.source_space);
+        if on_backdrop { return from_css(fg, params.backdrop_space); }
+        return fg;
+    }
+    var alpha = 0.0;
+    if all(p >= params.shadow_clip.xy) && all(p < params.shadow_clip.zw) {
+        let pos = (p - params.offset - params.origin) * params.scale;
+        alpha = sample_alpha(secondary_texture, pos, vec2(0)) * params.color.a;
+    }
+    if source.a == 0.0 && alpha == 0.0 { return backdrop; }
+
+    // WebRender draws the shadow onto the destination *first*, then the
+    // content. Reassociating these draws changes bytes on translucent edges.
+    let bg = bytes(to_css(backdrop, params.backdrop_space));
+    let shadow = bytes(vec4(params.color.rgb, 1.0) * alpha);
+    let fg = bytes(to_css(source, params.source_space));
+    let result = vec4<f32>(over(fg, over(shadow, bg))) / 255.0;
+    if on_backdrop { return from_css(result, params.backdrop_space); }
+    return result;
+}

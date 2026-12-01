@@ -483,6 +483,7 @@ pub fn prepare_ui_slices(
     texture_slicer_pipeline: Res<UiTextureSlicePipeline>,
     mut image_bind_groups: ResMut<UiTextureSliceImageBindGroups>,
     gpu_images: Res<RenderAssets<GpuImage>>,
+    filters: Res<ExtractedUiFilters>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     events: Res<SpriteAssetEvents>,
     mut previous_len: Local<usize>,
@@ -519,9 +520,16 @@ pub fn prepare_ui_slices(
             let mut batch_item_index = 0;
             let mut batch_image_handle = None;
             let mut batch_image_size = Vec2::ZERO;
+            let mut batch_main_entity = None;
 
             for item_index in 0..ui_phase.items.len() {
                 let item = &mut ui_phase.items[item_index];
+                let main_entity = item.main_entity().entity();
+                if batch_main_entity
+                    .is_some_and(|previous| !filters.same_group(previous, main_entity))
+                {
+                    batch_image_handle = None;
+                }
                 if let Some(texture_slices) = extracted_slices
                     .slices
                     .get(&item.main_entity())
@@ -569,6 +577,7 @@ pub fn prepare_ui_slices(
 
                             existing_batch = batches.last_mut();
                         } else {
+                            batch_main_entity = None;
                             continue;
                         }
                     } else if let Some(ref mut existing_batch) = existing_batch
@@ -596,6 +605,7 @@ pub fn prepare_ui_slices(
                                     )
                                 });
                         } else {
+                            batch_main_entity = None;
                             continue;
                         }
                     }
@@ -651,6 +661,8 @@ pub fn prepare_ui_slices(
                         Vec2::lerp,
                     );
                     if vertices.is_empty() {
+                        batch_image_handle = None;
+                        batch_main_entity = None;
                         continue;
                     }
 
@@ -677,8 +689,10 @@ pub fn prepare_ui_slices(
 
                     existing_batch.unwrap().1.range.end = vertices_index;
                     ui_phase.items[batch_item_index].batch_range_mut().end += 1;
+                    batch_main_entity = Some(main_entity);
                 } else {
                     batch_image_handle = None;
+                    batch_main_entity = None;
                 }
             }
         }

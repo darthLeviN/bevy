@@ -1916,18 +1916,20 @@ pub fn prepare_lights(
                 continue;
             }
 
-            let cascades = light
-                .cascades
-                .get(&entity)
-                .unwrap()
-                .iter()
-                .take(MAX_CASCADES_PER_LIGHT);
-            let frusta = light
-                .frusta
-                .get(&entity)
-                .unwrap()
-                .iter()
-                .take(MAX_CASCADES_PER_LIGHT);
+            // View creation/removal can reach the render world one frame apart
+            // from directional-light cascade extraction. A view without current
+            // cascade data cannot sample this light's shadow map yet.
+            let (Some(cascades), Some(frusta)) =
+                (light.cascades.get(&entity), light.frusta.get(&entity))
+            else {
+                if let Some(entities) = light_view_entities.remove(&entity) {
+                    despawn_entities(&mut commands, entities);
+                }
+                gpu_light.flags &= !DirectionalLightFlags::SHADOW_MAPS_ENABLED.bits();
+                continue;
+            };
+            let cascades = cascades.iter().take(MAX_CASCADES_PER_LIGHT);
+            let frusta = frusta.iter().take(MAX_CASCADES_PER_LIGHT);
 
             let iter = cascades
                 .zip(frusta)

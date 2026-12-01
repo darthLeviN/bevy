@@ -15,6 +15,10 @@ pub use image::ImageNodeAssetChangedSystems;
 mod pipeline;
 pub mod render_pass;
 mod text;
+pub mod ui_filter;
+mod ui_filter_render;
+
+pub use ui_filter::{ExtractedUiFilters, UiFilterGroup};
 pub mod ui_material;
 mod ui_material_pipeline;
 pub mod ui_texture_slice_pipeline;
@@ -132,6 +136,8 @@ pub mod stack_z_offsets {
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
 pub enum RenderUiSystems {
     ExtractChanges,
+    ExtractUiFilters,
+    ExtractMaterialBounds,
     ExtractCameraViews,
     ExtractBoxShadows,
     ExtractBackgrounds,
@@ -211,6 +217,7 @@ pub struct UiRenderPlugin;
 impl Plugin for UiRenderPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "ui.wesl");
+        bevy_asset::embedded_asset!(app, "ui_filter.wgsl");
 
         #[cfg(feature = "bevy_ui_debug")]
         app.init_resource::<GlobalUiDebugOptions>();
@@ -236,7 +243,10 @@ impl Plugin for UiRenderPlugin {
             .init_gpu_resource::<SpecializedRenderPipelines<UiPipeline>>()
             .init_gpu_resource::<ImageNodeBindGroups>()
             .init_gpu_resource::<UiMeta>()
+            .init_gpu_resource::<ui_filter_render::PreparedFilters>()
             .init_resource::<ExtractedUiNodes>()
+            .init_resource::<ExtractedUiFilters>()
+            .init_resource::<ui_filter::ExtractedMaterialBounds>()
             .allow_ambiguous_resource::<ExtractedUiNodes>()
             .init_resource::<DrawFunctions<TransparentUi>>()
             .init_resource::<ViewSortedRenderPhases<TransparentUi>>()
@@ -246,9 +256,12 @@ impl Plugin for UiRenderPlugin {
                 ExtractSchedule,
                 (
                     RenderUiSystems::ExtractChanges,
+                    RenderUiSystems::ExtractUiFilters,
                     RenderUiSystems::ExtractCameraViews,
                     RenderUiSystems::ExtractBoxShadows,
                     RenderUiSystems::ExtractBackgrounds,
+                    RenderUiSystems::ExtractMaterialBounds,
+                    RenderUiSystems::ExtractGradient,
                     RenderUiSystems::ExtractViewportNodes,
                     RenderUiSystems::ExtractImages,
                     RenderUiSystems::ExtractTextureSlice,
@@ -262,11 +275,13 @@ impl Plugin for UiRenderPlugin {
                 )
                     .chain_weak(),
             )
-            .add_systems(RenderStartup, init_ui_pipeline)
+            .add_systems(RenderStartup, (init_ui_pipeline, ui_filter_render::init_filter_pipeline))
             .add_systems(
                 ExtractSchedule,
                 (
                     extract_uinode_changes.in_set(RenderUiSystems::ExtractChanges),
+                    ui_filter::clear_material_bounds.in_set(RenderUiSystems::ExtractChanges),
+                    ui_filter::extract_ui_filters.in_set(RenderUiSystems::ExtractUiFilters),
                     extract_ui_camera_view
                         .after(extract_cameras)
                         .in_set(RenderUiSystems::ExtractCameraViews),
@@ -290,6 +305,7 @@ impl Plugin for UiRenderPlugin {
                     queue_uinodes.in_set(RenderSystems::Queue),
                     sort_phase_system::<TransparentUi>.in_set(RenderSystems::PhaseSort),
                     prepare_uinodes.in_set(RenderSystems::PrepareBindGroups),
+                    ui_filter_render::prepare_filters.in_set(RenderSystems::PrepareBindGroups),
                     clear_batches.in_set(RenderSystems::Cleanup),
                 ),
             )
@@ -2124,6 +2140,7 @@ pub fn prepare_uinodes(
     ui_pipeline: Res<UiPipeline>,
     mut image_bind_groups: ResMut<ImageNodeBindGroups>,
     gpu_images: Res<RenderAssets<GpuImage>>,
+    filters: Res<ExtractedUiFilters>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     events: Res<SpriteAssetEvents>,
     mut previous_len: Local<usize>,
@@ -2159,15 +2176,23 @@ pub fn prepare_uinodes(
         for ui_phase in phases.values_mut() {
             let mut batch_item_index = 0;
             let mut batch_image_handle = None;
+            let mut batch_main_entity = None;
 
             for item_index in 0..ui_phase.items.len() {
                 let item = &mut ui_phase.items[item_index];
+                let main_entity = item.main_entity().entity();
+                if batch_main_entity
+                    .is_some_and(|previous| !filters.same_group(previous, main_entity))
+                {
+                    batch_image_handle = None;
+                }
                 let Some(extracted_uinode) = extracted_uinodes
                     .uinodes
                     .get(&item.main_entity())
                     .and_then(|(_, sub_uinodes)| sub_uinodes.get(&item.entity()))
                 else {
                     batch_image_handle = None;
+                    batch_main_entity = None;
                     continue;
                 };
 
@@ -2210,6 +2235,7 @@ pub fn prepare_uinodes(
 
                         existing_batch = batches.last_mut();
                     } else {
+                        batch_main_entity = None;
                         continue;
                     }
                 } else if batch_image_handle == Some(AssetId::default())
@@ -2236,6 +2262,7 @@ pub fn prepare_uinodes(
                                 )
                             });
                     } else {
+                        batch_main_entity = None;
                         continue;
                     }
                 }
@@ -2312,6 +2339,8 @@ pub fn prepare_uinodes(
                             |a, b, t| (a.0.lerp(b.0, t), a.1.lerp(b.1, t)),
                         );
                         if vertices.is_empty() {
+                            batch_image_handle = None;
+                            batch_main_entity = None;
                             continue;
                         }
 
@@ -2388,6 +2417,7 @@ pub fn prepare_uinodes(
                                 Vec2::lerp,
                             );
                             if vertices.is_empty() {
+                                batch_image_handle = None;
                                 continue;
                             }
 
@@ -2417,6 +2447,7 @@ pub fn prepare_uinodes(
                 }
                 existing_batch.unwrap().1.range.end = vertices_index;
                 ui_phase.items[batch_item_index].batch_range_mut().end += 1;
+                batch_main_entity = Some(main_entity);
             }
         }
 
