@@ -49,6 +49,7 @@ pub fn init_ui_pipeline(mut commands: Commands, asset_server: Res<AssetServer>) 
 pub struct UiPipelineKey {
     pub target_format: TextureFormat,
     pub anti_alias: bool,
+    pub glyphs: bool,
 }
 
 impl SpecializedRenderPipeline for UiPipeline {
@@ -78,7 +79,7 @@ impl SpecializedRenderPipeline for UiPipeline {
                 VertexFormat::Float32x2,
             ],
         );
-        let shader_defs = if key.anti_alias {
+        let shader_defs = if key.anti_alias && !key.glyphs {
             vec!["ANTI_ALIAS".into()]
         } else {
             Vec::new()
@@ -93,6 +94,9 @@ impl SpecializedRenderPipeline for UiPipeline {
             },
             fragment: Some(FragmentState {
                 shader: self.shader.clone(),
+                entry_point: Some(
+                    if key.glyphs { "glyph_fragment" } else { "fragment" }.into(),
+                ),
                 shader_defs,
                 targets: vec![Some(ColorTargetState {
                     format: key.target_format,
@@ -105,5 +109,33 @@ impl SpecializedRenderPipeline for UiPipeline {
             label: Some("ui_pipeline".into()),
             ..default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_glyph_pipeline_excludes_shape_antialiasing() {
+        let pipeline = UiPipeline {
+            view_layout: BindGroupLayoutDescriptor::new("test_view", &[]),
+            image_layout: BindGroupLayoutDescriptor::new("test_image", &[]),
+            shader: Handle::default(),
+        };
+        let shape_key = UiPipelineKey {
+            target_format: TextureFormat::Rgba8Unorm,
+            anti_alias: true,
+            glyphs: false,
+        };
+        let shape = pipeline.specialize(shape_key).fragment.unwrap();
+        let glyphs = pipeline
+            .specialize(UiPipelineKey { glyphs: true, ..shape_key })
+            .fragment
+            .unwrap();
+        assert_eq!(shape.entry_point.as_deref(), Some("fragment"));
+        assert_eq!(shape.shader_defs, ["ANTI_ALIAS".into()]);
+        assert_eq!(glyphs.entry_point.as_deref(), Some("glyph_fragment"));
+        assert!(glyphs.shader_defs.is_empty());
     }
 }

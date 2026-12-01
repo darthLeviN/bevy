@@ -1482,6 +1482,7 @@ pub fn extract_viewport_nodes(
     }
 }
 
+
 pub fn extract_text_sections(
     mut commands: Commands,
     extracted_uinodes: ResMut<ExtractedUiNodes>,
@@ -2034,6 +2035,48 @@ pub(crate) const QUAD_VERTEX_POSITIONS: [Vec2; 4] = [
     Vec2::new(-0.5, 0.5),
 ];
 
+fn border_quad_size(size: Vec2, transform: Affine2, anti_alias: bool) -> Vec2 {
+    if !anti_alias || !size.cmpgt(Vec2::ZERO).all() || transform.matrix2.determinant() == 0.0 {
+        return size;
+    }
+
+    // The UI view uses physical pixels. Map the half-pixel coverage box back
+    // into node space so rotated and non-uniformly scaled edges do not clip it.
+    let inverse = transform.matrix2.inverse();
+    let padding = inverse.x_axis.abs() + inverse.y_axis.abs();
+    if padding.is_finite() {
+        size + padding
+    } else {
+        size
+    }
+}
+
+#[cfg(test)]
+mod border_quad_tests {
+    use super::*;
+
+    #[test]
+    fn border_quad_contains_half_pixel_fringe_under_rotation_and_scale() {
+        let size = Vec2::new(60.0, 24.0);
+        let transform = Affine2::from_scale_angle_translation(
+            Vec2::new(0.5, 2.0),
+            0.32,
+            Vec2::new(10.0, 18.0),
+        );
+        let half_outer = border_quad_size(size, transform, true) * 0.5;
+        for corner in QUAD_VERTEX_POSITIONS {
+            for pixel_offset in QUAD_VERTEX_POSITIONS {
+                let corner_with_fringe = corner * size
+                    + transform.matrix2.inverse() * pixel_offset;
+                assert!(corner_with_fringe.abs().cmple(half_outer + Vec2::splat(1e-5)).all());
+            }
+        }
+        assert_eq!(border_quad_size(size, transform, false), size);
+        assert_eq!(border_quad_size(size, Affine2::IDENTITY, true), size + Vec2::ONE);
+        assert_eq!(border_quad_size(Vec2::ZERO, transform, true), Vec2::ZERO);
+    }
+}
+
 #[derive(Component, Debug)]
 pub struct UiBatch {
     pub range: Range<u32>,
@@ -2046,6 +2089,7 @@ pub mod shader_flags {
     pub const UNTEXTURED: u32 = 0;
     /// Textured
     pub const TEXTURED: u32 = 1;
+
     /// Ordering: top left, top right, bottom right, bottom left.
     pub const CORNERS: [u32; 4] = [0, 2, 2 | 4, 4];
     pub const RADIAL: u32 = 16;
@@ -2087,18 +2131,26 @@ pub fn queue_uinodes(
                             transparent_render_phases
                                 .get_mut(&view.retained_view_entity)
                                 .map(|transparent_phase| {
-                                    let pipeline = pipelines.specialize(
+                                    let shape_key = UiPipelineKey {
+                                        target_format: view.target_format,
+                                        anti_alias: matches!(
+                                            ui_anti_alias,
+                                            None | Some(UiAntiAlias::On)
+                                        ),
+                                        glyphs: false,
+                                    };
+                                    let shape_pipeline =
+                                        pipelines.specialize(&pipeline_cache, &ui_pipeline, shape_key);
+                                    let glyph_pipeline = pipelines.specialize(
                                         &pipeline_cache,
                                         &ui_pipeline,
                                         UiPipelineKey {
-                                            target_format: view.target_format,
-                                            anti_alias: matches!(
-                                                ui_anti_alias,
-                                                None | Some(UiAntiAlias::On)
-                                            ),
+                                            anti_alias: false,
+                                            glyphs: true,
+                                            ..shape_key
                                         },
                                     );
-                                    (pipeline, transparent_phase)
+                                    (shape_pipeline, glyph_pipeline, transparent_phase)
                                 })
                         })
                 },
@@ -2106,13 +2158,18 @@ pub fn queue_uinodes(
             current_camera_entity = *extracted_camera_entity;
         }
 
-        let Some((pipeline, transparent_phase)) = current_phase.as_mut() else {
+        let Some((shape_pipeline, glyph_pipeline, transparent_phase)) = current_phase.as_mut() else {
             continue;
         };
         for (render_entity, extracted_uinode) in extracted_sub_uinodes.iter() {
+            let pipeline = if matches!(extracted_uinode.item, ExtractedUiItem::Glyphs { .. }) {
+                *glyph_pipeline
+            } else {
+                *shape_pipeline
+            };
             transparent_phase.add_transient(TransparentUi {
                 draw_function,
-                pipeline: *pipeline,
+                pipeline,
                 entity: (*render_entity, *main_entity),
                 sort_key: FloatOrd(extracted_uinode.z_order),
                 // batch_range will be calculated in prepare_uinodes
@@ -2143,6 +2200,7 @@ pub fn prepare_uinodes(
     filters: Res<ExtractedUiFilters>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     events: Res<SpriteAssetEvents>,
+    ui_anti_alias: Query<&UiAntiAlias>,
     mut previous_len: Local<usize>,
 ) {
     // If an image has changed, the GpuImage has (probably) changed
@@ -2177,6 +2235,7 @@ pub fn prepare_uinodes(
             let mut batch_item_index = 0;
             let mut batch_image_handle = None;
             let mut batch_main_entity = None;
+            let mut batch_pipeline = None;
 
             for item_index in 0..ui_phase.items.len() {
                 let item = &mut ui_phase.items[item_index];
@@ -2186,10 +2245,10 @@ pub fn prepare_uinodes(
                 {
                     batch_image_handle = None;
                 }
-                let Some(extracted_uinode) = extracted_uinodes
+                let Some((camera, extracted_uinode)) = extracted_uinodes
                     .uinodes
                     .get(&item.main_entity())
-                    .and_then(|(_, sub_uinodes)| sub_uinodes.get(&item.entity()))
+                    .and_then(|(camera, nodes)| nodes.get(&item.entity()).map(|node| (*camera, node)))
                 else {
                     batch_image_handle = None;
                     batch_main_entity = None;
@@ -2203,6 +2262,7 @@ pub fn prepare_uinodes(
                 let mut existing_batch = batches.last_mut();
 
                 if batch_image_handle.is_none()
+                    || batch_pipeline != Some(item.pipeline)
                     || existing_batch.is_none()
                     || (batch_image_handle != Some(AssetId::default())
                         && extracted_uinode.image != AssetId::default()
@@ -2211,6 +2271,7 @@ pub fn prepare_uinodes(
                     if let Some(gpu_image) = gpu_images.get(extracted_uinode.image) {
                         batch_item_index = item_index;
                         batch_image_handle = Some(extracted_uinode.image);
+                        batch_pipeline = Some(item.pipeline);
 
                         let new_batch = UiBatch {
                             range: vertices_index..vertices_index,
@@ -2287,8 +2348,16 @@ pub fn prepare_uinodes(
 
                         let transform = extracted_uinode.transform;
 
-                        // Specify the corners of the node
-                        let points = QUAD_VERTEX_POSITIONS.map(|pos| pos * rect_size);
+                        let quad_size = if matches!(node_type, NodeType::Border(_)) {
+                            border_quad_size(
+                                rect_size,
+                                transform,
+                                !matches!(ui_anti_alias.get(camera), Ok(UiAntiAlias::Off)),
+                            )
+                        } else {
+                            rect_size
+                        };
+                        let points = QUAD_VERTEX_POSITIONS.map(|pos| pos * quad_size);
                         let positions = points.map(|pos| transform.transform_point2(pos));
 
                         let uvs = if flags == shader_flags::UNTEXTURED {

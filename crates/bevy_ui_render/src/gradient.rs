@@ -842,6 +842,7 @@ pub fn prepare_gradient(
     view_uniforms: Res<ViewUniforms>,
     gradients_pipeline: Res<GradientPipeline>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
+    ui_anti_alias: Query<&UiAntiAlias>,
     mut previous_len: Local<usize>,
 ) {
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
@@ -862,10 +863,12 @@ pub fn prepare_gradient(
         for ui_phase in phases.values_mut() {
             for item_index in 0..ui_phase.items.len() {
                 let item = &mut ui_phase.items[item_index];
-                if let Some(gradient) = extracted_gradients
+                if let Some((camera, gradient)) = extracted_gradients
                     .items
                     .get(&item.main_entity())
-                    .and_then(|(_, subgradients)| subgradients.get(&item.entity()))
+                    .and_then(|(camera, gradients)| {
+                        gradients.get(&item.entity()).map(|gradient| (*camera, gradient))
+                    })
                 {
                     // Gradient vertices are stored per node and rendered as a single-item draw;
                     // retain that hard boundary regardless of filter membership.
@@ -874,10 +877,17 @@ pub fn prepare_gradient(
 
                     let rect_size = uinode_rect.size();
 
-                    // Specify the corners of the node
-                    let corner_points = QUAD_VERTEX_POSITIONS.map(|pos| pos * rect_size);
-                    let positions =
-                        corner_points.map(|pos| gradient.transform.transform_point2(pos));
+                    let quad_size = if matches!(gradient.node_type, NodeType::Border(_)) {
+                        border_quad_size(
+                            rect_size,
+                            gradient.transform,
+                            !matches!(ui_anti_alias.get(camera), Ok(UiAntiAlias::Off)),
+                        )
+                    } else {
+                        rect_size
+                    };
+                    let points = QUAD_VERTEX_POSITIONS.map(|pos| pos * quad_size);
+                    let positions = points.map(|pos| gradient.transform.transform_point2(pos));
 
                     let uvs = { [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y] };
 
@@ -891,7 +901,7 @@ pub fn prepare_gradient(
                         ResolvedGradient::Linear { angle } => {
                             let corner_index = (angle - FRAC_PI_2).rem_euclid(TAU) / FRAC_PI_2;
                             (
-                                corner_points[corner_index as usize].into(),
+                                (QUAD_VERTEX_POSITIONS[corner_index as usize] * rect_size).into(),
                                 // CSS angles increase in a clockwise direction
                                 [sin(angle), -cos(angle)],
                                 0,
@@ -912,10 +922,10 @@ pub fn prepare_gradient(
                     let vertices = clip_polygon(
                         gradient.clip.as_ref(),
                         &[
-                            (positions[0], (uvs[0], corner_points[0])),
-                            (positions[1], (uvs[1], corner_points[1])),
-                            (positions[2], (uvs[2], corner_points[2])),
-                            (positions[3], (uvs[3], corner_points[3])),
+                            (positions[0], (uvs[0], points[0])),
+                            (positions[1], (uvs[1], points[1])),
+                            (positions[2], (uvs[2], points[2])),
+                            (positions[3], (uvs[3], points[3])),
                         ],
                         |a, b, t| (a.0.lerp(b.0, t), a.1.lerp(b.1, t)),
                     );

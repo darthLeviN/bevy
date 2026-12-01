@@ -11,6 +11,7 @@ const BORDER_BOTTOM: u32 = 2048u;
 const BORDER_ANY: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
 const INVERT: u32 = 4096u;
 
+
 fn enabled(flags: u32, mask: u32) -> bool {
     return (flags & mask) != 0u;
 }
@@ -114,10 +115,18 @@ fn sd_rounded_box(
     }
     // Vector from the center of the corner ellipse to the point.
     let q = corner_to_point + radius;
-    let edge_distance = max(q.x - radius.x, q.y - radius.y);
-    let inv_radii_sq = 1.0 / (radius * radius);
-    let corner_distance = distance_to_ellipse_approx(q, inv_radii_sq, 1.0);
-    return select(edge_distance, corner_distance, q.x > 0.0 && q.y > 0.0);
+    if q.x <= 0.0 || q.y <= 0.0 {
+        return straight_distance;
+    }
+
+    let scaled = q / radius;
+    let k = length(scaled);
+    // Use the gradient of length(q / radius), not its square. The resulting
+    // distance is exact for circles and does not diverge near the corner center.
+    let corner_distance = (k - 1.0) * (k / length(scaled / radius));
+    // The rounded box is contained in the straight box. Enforce that lower
+    // bound so the inside distance meets the straight segments continuously.
+    return max(straight_distance, corner_distance);
 }
 
 fn sd_inset_rounded_box(
@@ -169,17 +178,20 @@ fn nearest_border_active(point_vs_mid: vec2<f32>, size: vec2<f32>, width: vec4<f
     // get point vs top left
     let point = clamp(point_vs_mid + size * 0.49999, vec2(0.0), size);
 
-    let left = point.x / width.x;
-    let top = point.y / width.y;
-    let right = (size.x - point.x) / width.z;
-    let bottom = (size.y - point.y) / width.w;
+    // The AA fringe can reach the box boundary, where a zero-width side
+    // must not participate in the nearest-side comparison (including 0/0).
+    let has_width = width > vec4(0.0);
+    let distance = select(
+        vec4(1e30),
+        vec4(point, size - point) / select(vec4(1.0), width, has_width),
+        has_width,
+    );
+    let min_dist = min(min(distance.x, distance.y), min(distance.z, distance.w));
 
-    let min_dist = min(min(left, top), min(right, bottom));
-
-    return (enabled(flags, BORDER_LEFT) && min_dist == left) ||
-        (enabled(flags, BORDER_TOP) && min_dist == top) ||
-        (enabled(flags, BORDER_RIGHT) && min_dist == right) ||
-        (enabled(flags, BORDER_BOTTOM) && min_dist == bottom);
+    return (has_width.x && enabled(flags, BORDER_LEFT) && min_dist == distance.x) ||
+        (has_width.y && enabled(flags, BORDER_TOP) && min_dist == distance.y) ||
+        (has_width.z && enabled(flags, BORDER_RIGHT) && min_dist == distance.z) ||
+        (has_width.w && enabled(flags, BORDER_BOTTOM) && min_dist == distance.w);
 }
 
 /// get alpha for antialiasing for sdf
@@ -200,23 +212,25 @@ fn draw_uinode(
     flags: u32,
 ) -> vec4<f32> {
     let inner = sd_inset_rounded_box(point, size, radius_x, radius_y, border);
-    var edge = inner * select(1.0, -1.0, enabled(flags, INVERT));
-    var smooth_edge = true;
+    let is_border = enabled(flags, BORDER_ANY);
+    var outer = inner * select(1.0, -1.0, enabled(flags, INVERT));
     var mask = 1.0;
-    if enabled(flags, BORDER_ANY) {
-        let outer = sd_rounded_box(point, size, radius_x, radius_y);
-        edge = max(outer, -inner);
-        smooth_edge = outer < inner;
+    if is_border {
+        outer = sd_rounded_box(point, size, radius_x, radius_y);
         mask = select(0.0, 1.0, nearest_border_active(point, size, border, flags));
     }
 
-    // fwidth must execute in uniform control flow, even when adjacent primitives
-    // select different border flags. Only the distance and coverage vary.
-    let hard = 1.0 - step(0.0, edge);
+    // Differentiate the two boundaries separately. The distance to the
+    // ring itself has a cusp that gives unstable widths on thin borders.
+    // Keep derivatives outside the potentially non-uniform border branch.
     @if(ANTI_ALIAS)
-    let coverage = select(hard, antialias(edge), smooth_edge);
+    let coverage = antialias(outer) - select(
+        0.0,
+        antialias(inner),
+        is_border && all(size > border.xy + border.zw),
+    );
     @else
-    let coverage = hard;
+    let coverage = 1.0 - step(0.0, select(outer, max(outer, -inner), is_border));
     return vec4(color.rgb, saturate(color.a * coverage * mask));
 }
 
@@ -231,27 +245,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     return draw_uinode(color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags);
 }
 
-/// One iteration of Newton's method on the 2D equation of an ellipse:
-///
-///     E(x, y) = x^2/a^2 + y^2/b^2 - 1
-///
-/// The Jacobian of this equation is:
-///
-///     J(E(x, y)) = [ 2*x/a^2 2*y/b^2 ]
-///
-/// We approximate the distance with:
-///
-///     E(x, y) / ||J(E(x, y))||
-///
-/// See G. Taubin, "Distance Approximations for Rasterizing Implicit
-/// Curves", section 3.
-///
-/// A scale relative to the unit scale of the ellipse may be passed in to cause
-/// the math to degenerate to length(p) when scale is 0, or otherwise give the
-/// normal distance approximation if scale is 1.
-fn distance_to_ellipse_approx(p: vec2<f32>, inv_radii_sq: vec2<f32>, scale: f32) -> f32 {
-    let p_r = p * inv_radii_sq;
-    let g = dot(p, p_r) - scale;
-    let dG = (1.0 + scale) * p_r;
-    return g * inverseSqrt(dot(dG, dG));
+@fragment
+fn glyph_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    let color = in.color * textureSample(sprite_texture, sprite_sampler, in.uv);
+    return vec4(color.rgb, saturate(color.a));
 }
+
