@@ -227,7 +227,16 @@ fn draw_uinode(
     // ring itself has a cusp that gives unstable widths on thin borders.
     // Keep derivatives outside the potentially non-uniform border branch.
     @if(ANTI_ALIAS)
-    let coverage = antialias(outer) - select(
+    let axis_width = max(fwidth(point), vec2<f32>(1e-4));
+    @if(ANTI_ALIAS)
+    // Differentiate each straight edge before taking the intersection. At a
+    // square corner fwidth(max(dx, dy)) can count both one-pixel gradients.
+    let square_edges = saturate(vec2<f32>(0.5) - (abs(point) - 0.5 * size) / axis_width);
+    @if(ANTI_ALIAS)
+    let square_fill = !is_border && !enabled(flags, INVERT) && all(border == vec4<f32>(0.0))
+        && all(min(radius_x, radius_y) == vec4<f32>(0.0));
+    @if(ANTI_ALIAS)
+    let coverage = select(antialias(outer), square_edges.x * square_edges.y, square_fill) - select(
         0.0,
         antialias(inner),
         is_border && all(size > border.xy + border.zw),
