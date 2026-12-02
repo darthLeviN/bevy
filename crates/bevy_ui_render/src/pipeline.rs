@@ -50,6 +50,7 @@ pub struct UiPipelineKey {
     pub target_format: TextureFormat,
     pub anti_alias: bool,
     pub glyphs: bool,
+    pub srgb_compositing: bool,
 }
 
 impl SpecializedRenderPipeline for UiPipeline {
@@ -79,11 +80,13 @@ impl SpecializedRenderPipeline for UiPipeline {
                 VertexFormat::Float32x2,
             ],
         );
-        let shader_defs = if key.anti_alias && !key.glyphs {
-            vec!["ANTI_ALIAS".into()]
-        } else {
-            Vec::new()
-        };
+        let mut shader_defs = Vec::new();
+        if key.anti_alias && !key.glyphs {
+            shader_defs.push("ANTI_ALIAS".into());
+        }
+        if key.srgb_compositing {
+            shader_defs.push("SRGB_OUTPUT".into());
+        }
 
         RenderPipelineDescriptor {
             vertex: VertexState {
@@ -127,6 +130,7 @@ mod tests {
             target_format: TextureFormat::Rgba8Unorm,
             anti_alias: true,
             glyphs: false,
+            srgb_compositing: false,
         };
         let shape = pipeline.specialize(shape_key).fragment.unwrap();
         let glyphs = pipeline
@@ -137,5 +141,18 @@ mod tests {
         assert_eq!(shape.shader_defs, ["ANTI_ALIAS".into()]);
         assert_eq!(glyphs.entry_point.as_deref(), Some("glyph_fragment"));
         assert!(glyphs.shader_defs.is_empty());
+        for target_format in [TextureFormat::Rgba8Unorm, TextureFormat::Rgba8UnormSrgb] {
+            for glyphs in [false, true] {
+                let encoded = pipeline.specialize(UiPipelineKey {
+                    target_format, glyphs, srgb_compositing: true, ..shape_key
+                }).fragment.unwrap();
+                assert!(encoded.shader_defs.contains(&"SRGB_OUTPUT".into()));
+                assert_eq!(encoded.shader_defs.contains(&"ANTI_ALIAS".into()), !glyphs);
+                let linear = pipeline.specialize(UiPipelineKey {
+                    target_format, glyphs, srgb_compositing: false, ..shape_key
+                }).fragment.unwrap();
+                assert!(!linear.shader_defs.contains(&"SRGB_OUTPUT".into()));
+            }
+        }
     }
 }

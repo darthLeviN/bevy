@@ -1,5 +1,5 @@
 import bevy_render::view::View;
-import package::ui::draw_uinode;
+import package::ui::{draw_uinode, ui_output};
 
 import bevy_render::color_operations::{
     mix_oklch,
@@ -124,7 +124,7 @@ fn fragment(in: GradientVertexOutput) -> @location(0) vec4<f32> {
         in.flags
     );
 
-    return draw_uinode(gradient_color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags);
+    return ui_output(draw_uinode(gradient_color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags));
 }
 
 fn rem_euclid(a: f32, b: f32) -> f32 {

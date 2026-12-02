@@ -231,7 +231,11 @@ fn extracted_node_bounds(node: &ExtractedUiNode) -> Option<Rect> {
         ExtractedUiItem::Glyphs { glyphs } => {
             let mut bounds: Option<Rect> = None;
             for glyph in glyphs {
-                let rect = quad_bounds(node.transform, Rect::from_center_size(glyph.translation, glyph.rect.size()), node.clip.as_ref())?;
+                let rect = quad_bounds(
+                    glyph.quad_transform(node.transform),
+                    Rect::from_center_size(glyph.translation, glyph.rect.size()),
+                    node.clip.as_ref(),
+                )?;
                 if !rect.is_empty() {
                     bounds = Some(bounds.map_or(rect, |previous| previous.union(rect)));
                 }
@@ -373,6 +377,8 @@ mod tests {
             item: ExtractedUiItem::Glyphs { glyphs: vec![ExtractedGlyph {
                 color: Color::WHITE.into(),
                 translation: Vec2::ZERO,
+                screen_aligned: false,
+                is_alpha_mask: true,
                 rect: Rect::from_corners(Vec2::ZERO, Vec2::new(12.0, 8.0)),
             }] },
         });

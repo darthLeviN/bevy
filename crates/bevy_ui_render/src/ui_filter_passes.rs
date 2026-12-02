@@ -65,8 +65,8 @@ pub(super) struct Params {
     offset: Vec2,
     support: u32,
     mode: u32,
-    source_space: u32,
-    backdrop_space: u32,
+    pub(super) source_space: u32,
+    pub(super) backdrop_space: u32,
 }
 
 pub(super) enum ShadowTarget {

@@ -4,7 +4,7 @@ use core::{hash::Hash, ops::Range};
 
 use bevy_app::prelude::*;
 use bevy_asset::*;
-use bevy_camera::visibility::InheritedVisibility;
+use bevy_camera::{visibility::InheritedVisibility, CompositingSpace};
 use bevy_color::{Alpha, ColorToComponents, LinearRgba};
 use bevy_ecs::entity::EntityIndexMap;
 use bevy_ecs::prelude::*;
@@ -39,6 +39,22 @@ use crate::{
 };
 
 use super::{stack_z_offsets, UiCameraView, QUAD_VERTEX_POSITIONS};
+
+#[cfg(test)]
+#[test]
+fn shadow_pipeline_specializes_encoded_output() {
+    let pipeline = BoxShadowPipeline {
+        view_layout: BindGroupLayoutDescriptor::new("test", &[]),
+        shader: Handle::default(),
+    };
+    for srgb_compositing in [false, true] {
+        let fragment = pipeline.specialize(BoxShadowPipelineKey {
+            target_format: TextureFormat::Rgba8Unorm, samples: 4, srgb_compositing,
+        }).fragment.unwrap();
+        assert_eq!(fragment.shader_defs.contains(&"SRGB_OUTPUT".into()), srgb_compositing);
+        assert!(fragment.shader_defs.contains(&ShaderDefVal::UInt("SHADOW_SAMPLES".into(), 4)));
+    }
+}
 
 /// A plugin that enables the rendering of box shadows.
 pub struct BoxShadowPlugin;
@@ -131,6 +147,7 @@ pub struct BoxShadowPipelineKey {
     pub target_format: TextureFormat,
     /// Number of samples, a higher value results in better quality shadows.
     pub samples: u32,
+    pub srgb_compositing: bool,
 }
 
 impl SpecializedRenderPipeline for BoxShadowPipeline {
@@ -158,7 +175,8 @@ impl SpecializedRenderPipeline for BoxShadowPipeline {
                 VertexFormat::Float32x2,
             ],
         );
-        let shader_defs = vec![ShaderDefVal::UInt("SHADOW_SAMPLES".into(), key.samples)];
+        let mut shader_defs = vec![ShaderDefVal::UInt("SHADOW_SAMPLES".into(), key.samples)];
+        if key.srgb_compositing { shader_defs.push("SRGB_OUTPUT".into()); }
 
         RenderPipelineDescriptor {
             vertex: VertexState {
@@ -405,7 +423,7 @@ pub fn queue_shadows(
     box_shadow_pipeline: Res<BoxShadowPipeline>,
     mut pipelines: ResMut<SpecializedRenderPipelines<BoxShadowPipeline>>,
     mut transparent_render_phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
-    render_views: Query<(&UiCameraView, Option<&BoxShadowSamples>), With<ExtractedView>>,
+    render_views: Query<(&UiCameraView, Option<&BoxShadowSamples>, Option<&ResolvedCompositingSpace>), With<ExtractedView>>,
     camera_views: Query<&ExtractedView>,
     pipeline_cache: Res<PipelineCache>,
     draw_functions: Res<DrawFunctions<TransparentUi>>,
@@ -419,7 +437,7 @@ pub fn queue_shadows(
     {
         if current_camera_entity != *extracted_camera_entity {
             current_phase = render_views.get(*extracted_camera_entity).ok().and_then(
-                |(default_camera_view, shadow_samples)| {
+                |(default_camera_view, shadow_samples, space)| {
                     camera_views
                         .get(default_camera_view.0)
                         .ok()
@@ -433,6 +451,7 @@ pub fn queue_shadows(
                                         BoxShadowPipelineKey {
                                             target_format: view.target_format,
                                             samples: shadow_samples.copied().unwrap_or_default().0,
+                                            srgb_compositing: ResolvedCompositingSpace::space(space) == Some(CompositingSpace::Srgb),
                                         },
                                     );
                                     (pipeline, transparent_phase)

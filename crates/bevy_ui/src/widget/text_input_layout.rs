@@ -427,6 +427,7 @@ pub fn update_editable_text_layout(
                                     position: Vec2::new(glyph.x, glyph.y)
                                         + atlas_info.rect.size() / 2.
                                         + atlas_info.offset,
+                                    screen_position: None,
                                     atlas_info,
                                     section_index: brush.section_index,
                                     line_index: line_index as u32,

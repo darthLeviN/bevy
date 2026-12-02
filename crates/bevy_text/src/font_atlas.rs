@@ -1,6 +1,6 @@
 use bevy_asset::{Assets, Handle, RenderAssetUsages};
 use bevy_image::{prelude::*, ImageSampler, ToExtents};
-use bevy_math::{UVec2, Vec2};
+use bevy_math::{Mat2, UVec2, Vec2};
 use bevy_platform::collections::HashMap;
 use swash::scale::Scaler;
 use wgpu_types::{Extent3d, TextureDimension, TextureFormat};
@@ -16,12 +16,13 @@ pub struct GlyphCacheKey {
     /// Id used to look up the glyph
     pub glyph_id: u16,
     phase: [u8; 2],
+    matrix_bits: Option<[u32; 4]>,
 }
 
 impl GlyphCacheKey {
     /// Selects the glyph rasterized at an integer pixel origin.
     pub const fn new(glyph_id: u16) -> Self {
-        Self { glyph_id, phase: [0; 2] }
+        Self { glyph_id, phase: [0; 2], matrix_bits: None }
     }
 
     /// Returns the mask key and integer anchor for a quarter-pixel position.
@@ -29,11 +30,24 @@ impl GlyphCacheKey {
         let steps = (position * 4.0).round();
         let anchor = (steps * 0.25).floor();
         let phase = steps - anchor * 4.0;
-        (Self { glyph_id, phase: [phase.x as u8, phase.y as u8] }, anchor)
+        (Self { phase: [phase.x as u8, phase.y as u8], ..Self::new(glyph_id) }, anchor)
+    }
+
+    pub(crate) fn with_transform(mut self, matrix: Mat2) -> Self {
+        if matrix != Mat2::IDENTITY {
+            self.matrix_bits = Some(matrix.to_cols_array().map(f32::to_bits));
+        }
+        self
+    }
+
+    fn outline_transform(self) -> Option<swash::zeno::Transform> {
+        let [xx, xy, yx, yy] = self.matrix_bits?.map(f32::from_bits);
+        // Swash outlines are Y-up; Bevy's UI transform is in Y-down pixels.
+        Some(swash::zeno::Transform::new(xx, -xy, -yx, yy, 0.0, 0.0))
     }
 
     fn offset(self) -> swash::zeno::Vector {
-        swash::zeno::Vector::new(self.phase[0] as f32 * 0.25, self.phase[1] as f32 * 0.25)
+        swash::zeno::Vector::new(self.phase[0] as f32 * 0.25, -(self.phase[1] as f32) * 0.25)
     }
 }
 
@@ -240,9 +254,16 @@ fn rasterize_glyph(
         swash::scale::Source::Outline,
     ])
     .format(swash::zeno::Format::Alpha)
+    .transform(key.outline_transform())
     .offset(key.offset())
     .render(scaler, key.glyph_id)
     .ok_or(TextError::FailedToGetGlyphImage(key.glyph_id))?;
+
+    // Embedded bitmaps do not receive the outline transform. Leave those on
+    // the existing textured-quad path rather than silently drawing them upright.
+    if key.matrix_bits.is_some() && !matches!(image.source, swash::scale::Source::Outline) {
+        return Err(TextError::FailedToGetGlyphImage(key.glyph_id));
+    }
 
     let left = image.placement.left;
     let top = image.placement.top;
@@ -348,6 +369,29 @@ mod allocation_regression_tests {
         ).unwrap();
         assert_ne!(a.rect, b.rect);
         assert_eq!(get_glyph_atlas_info(&mut atlases, half).unwrap().rect, b.rect);
+    }
+
+    #[test]
+    fn rotated_masks_apply_the_screen_angle_to_the_outline() {
+        let font = FontRef::from_index(include_bytes!("FiraMono-subset.ttf"), 0).unwrap();
+        let glyph = font.charmap().map('M');
+        let (key, _) = GlyphCacheKey::positioned(glyph, Vec2::splat(0.25));
+        assert_eq!(key.offset().y, -0.25);
+        let rotation = Mat2::from_angle(0.4);
+        let rotated = key.with_transform(rotation);
+        assert_ne!(rotated, key);
+        assert_ne!(rotated, key.with_transform(Mat2::from_angle(-0.4)));
+        let point = Vec2::new(2.0, -5.0);
+        let expected = rotation * point;
+        let result = rotated.outline_transform().unwrap()
+            .transform_point(swash::zeno::Point::new(point.x, -point.y));
+        assert!(Vec2::new(result.x, -result.y).abs_diff_eq(expected, 1e-5));
+
+        let mut context = ScaleContext::new();
+        let mut scaler = context.builder(font).size(14.0).build();
+        let (upright, _, _) = rasterize_glyph(&mut scaler, key, FontSmoothing::AntiAliased).unwrap();
+        let (rotated, _, _) = rasterize_glyph(&mut scaler, rotated, FontSmoothing::AntiAliased).unwrap();
+        assert_ne!(rotated.data, upright.data);
     }
 
     // Regression test for https://github.com/bevyengine/bevy/issues/25224.

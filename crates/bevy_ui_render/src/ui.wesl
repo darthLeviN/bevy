@@ -1,4 +1,6 @@
 import bevy_render::view::View;
+@if(SRGB_OUTPUT)
+import bevy_render::color_operations::linear_to_srgb;
 
 const TEXTURED = 1u;
 const RIGHT_VERTEX = 2u;
@@ -10,6 +12,7 @@ const BORDER_RIGHT: u32 = 1024u;
 const BORDER_BOTTOM: u32 = 2048u;
 const BORDER_ANY: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
 const INVERT: u32 = 4096u;
+const GLYPH_ALPHA_MASK: u32 = 8192u;
 
 
 fn enabled(flags: u32, mask: u32) -> bool {
@@ -242,12 +245,24 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // This allows us to draw both textured and untextured shapes together in the same batch.
     let color = select(in.color, in.color * texture_color, enabled(in.flags, TEXTURED));
 
-    return draw_uinode(color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags);
+    return ui_output(draw_uinode(color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags));
+}
+
+fn ui_output(color: vec4<f32>) -> vec4<f32> {
+    @if(SRGB_OUTPUT)
+    return vec4(linear_to_srgb(color.rgb), color.a);
+    @else
+    return color;
 }
 
 @fragment
 fn glyph_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-    let color = in.color * textureSample(sprite_texture, sprite_sampler, in.uv);
-    return vec4(color.rgb, saturate(color.a));
+    let texel = textureSample(sprite_texture, sprite_sampler, in.uv);
+    // The pipeline blends straight alpha. Only color glyphs supply RGB;
+    // interpolating the atlas's black padding must not change mask ink.
+    let mask = enabled(in.flags, GLYPH_ALPHA_MASK);
+    let rgb = select(in.color.rgb * texel.rgb, in.color.rgb, mask);
+    let alpha = saturate(in.color.a * texel.a);
+    return ui_output(vec4(rgb, alpha));
 }
 

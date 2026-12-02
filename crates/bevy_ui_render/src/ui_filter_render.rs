@@ -130,7 +130,10 @@ impl Tasks {
                     }
                 }
                 Step::Filter { group, children } => {
-                    let rect = self.prepare_group(*group, children, filters, size, viewport, None, draw_bounds);
+                    // Nested layers use the same encoded representation as their parent
+                    // only for the explicitly resolved sRGB UI path.
+                    let nested_space = (space == Some(CompositingSpace::Srgb)).then_some(CompositingSpace::Srgb);
+                    let rect = self.prepare_group(*group, children, filters, size, viewport, nested_space, draw_bounds);
                     if !rect.is_empty() { bounds = bounds.union(rect); }
                 }
             }
@@ -149,7 +152,8 @@ impl Tasks {
             } else {
                 ShadowTarget::Intermediate
             };
-            let passes = shadow_passes(size, bounds, operation, layer.scale_factor, index != 0, output);
+            let source_is_css = index != 0 || space == Some(CompositingSpace::Srgb);
+            let passes = shadow_passes(size, bounds, operation, layer.scale_factor, source_is_css, output);
             for pass in &passes {
                 if matches!(pass.target, Slot::Mask0 | Slot::Mask1) {
                     self.mask_size = self.mask_size.max(pass.size);
@@ -400,6 +404,33 @@ mod tests {
         UiFilterGroup { root: entity(root), members: members.iter().map(|id| entity(*id)).collect(),
             operations: vec![UiFilterOperation::default()], scale_factor: 1.0, clip: None }
     }
+    #[test]
+    fn filter_layers_follow_resolved_srgb_space_including_nested_groups() {
+        let mut outer = group(1, &[1, 2]);
+        outer.operations = vec![UiFilterOperation::default(), UiFilterOperation::default()];
+        let filters = ExtractedUiFilters { groups: vec![outer, group(2, &[2])] };
+        let steps = plan(&[entity(1), entity(2)], &filters, None);
+        let [Step::Filter { group, children }] = steps.as_slice() else { panic!("missing outer group") };
+        for (space, expected_source, expected_nested_backdrop) in [
+            (Some(CompositingSpace::Srgb), 1, 1),
+            (None, 0, 0),
+            (Some(CompositingSpace::Oklab), 0, 0),
+        ] {
+            let mut tasks = Tasks::default();
+            let viewport = Rect::new(0., 0., 100., 100.);
+            tasks.prepare_group(*group, children, &filters, UVec2::splat(100), viewport, space,
+                &|_| Some(Rect::new(10., 10., 20., 20.)));
+            let outer = &tasks.groups[&0];
+            assert_eq!(outer[0].last().unwrap().params.source_space, expected_source);
+            assert_eq!(outer[1].last().unwrap().params.source_space, 1);
+            assert_eq!(outer[1].last().unwrap().params.backdrop_space,
+                match space { Some(CompositingSpace::Srgb) => 1, Some(CompositingSpace::Oklab) => 2, _ => 0 });
+            let nested = &tasks.groups[&1][0];
+            assert_eq!(nested.last().unwrap().params.source_space, expected_source);
+            assert_eq!(nested.last().unwrap().params.backdrop_space, expected_nested_backdrop);
+        }
+    }
+
     #[test]
     fn css_drop_shadow_blur_radius_maps_to_webrender_sigma() {
         assert_eq!(css_drop_shadow_sigma(4.0, 1.0), 4.0);

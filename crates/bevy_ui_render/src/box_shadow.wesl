@@ -1,4 +1,6 @@
 import bevy_render::view::View;
+@if(SRGB_OUTPUT)
+import bevy_render::color_operations::linear_to_srgb;
 import bevy_render::globals::Globals;
 import package::ui::{
     select_corner_radius
@@ -96,5 +98,8 @@ fn fragment(
     in: BoxShadowVertexOutput,
 ) -> @location(0) vec4<f32> {
     let g = in.color.a * roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, in.point, max(in.blur, 0.01), in.radius_x, in.radius_y);
+    @if(SRGB_OUTPUT)
+    return vec4(linear_to_srgb(in.color.rgb), g);
+    @else
     return vec4(in.color.rgb, g);
 }

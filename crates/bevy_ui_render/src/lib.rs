@@ -28,7 +28,7 @@ mod debug_overlay;
 
 use bevy_a11y::AccessibilitySystems;
 use bevy_camera::visibility::InheritedVisibility;
-use bevy_camera::{Camera, Camera2d, Camera3d, RenderTarget};
+use bevy_camera::{Camera, Camera2d, Camera3d, CompositingSpace, RenderTarget};
 use bevy_ecs::entity::EntityIndexMap;
 use bevy_reflect::prelude::ReflectDefault;
 use bevy_reflect::Reflect;
@@ -37,7 +37,8 @@ use bevy_render::sync_world::{MainEntityHashMap, MainEntityHashSet};
 use bevy_shader::load_shader_library;
 use bevy_sprite_render::SpriteAssetEvents;
 use bevy_ui::widget::{
-    ImageNode, ImageNodeSize, InlineImage, NodeImageMode, Text, TextShadow, ViewportNode,
+    ImageNode, ImageNodeSize, InlineImage, NodeImageMode, Text, TextShadow,
+    ViewportNode,
 };
 use bevy_ui::{
     BackgroundColor, BackgroundGradient, BorderColor, BorderGradient, BoxShadow, CalculatedClip,
@@ -65,7 +66,7 @@ use bevy_render::{
     renderer::{RenderDevice, RenderQueue},
     sync_world::{MainEntity, RenderEntity},
     texture::GpuImage,
-    view::{ExtractedView, RetainedViewEntity, ViewUniforms},
+    view::{ExtractedView, ResolvedCompositingSpace, RetainedViewEntity, ViewUniforms},
     Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
 };
 use bevy_sprite::BorderRect;
@@ -414,6 +415,18 @@ pub struct ExtractedGlyph {
     pub color: LinearRgba,
     pub translation: Vec2,
     pub rect: Rect,
+    pub screen_aligned: bool,
+    pub is_alpha_mask: bool,
+}
+
+impl ExtractedGlyph {
+    fn quad_transform(&self, transform: Affine2) -> Affine2 {
+        if self.screen_aligned {
+            Affine2::from_translation(transform.translation)
+        } else {
+            transform
+        }
+    }
 }
 
 /// The list of UI nodes, as well as the set of nodes that changed.
@@ -481,6 +494,7 @@ pub fn extract_uinode_changes(
                         Changed<ComputedTextBlock>,
                         Changed<TextColor>,
                         Changed<TextLayoutInfo>,
+
                     )>,
                     Or<(
                         Changed<TextCursorStyle>,
@@ -1500,6 +1514,7 @@ pub fn extract_text_sections(
             &TextLayoutInfo,
             Option<&EditableText>,
             Option<&TextCursorStyle>,
+
         )>,
     >,
     text_styles: Extract<Query<&TextColor>>,
@@ -1523,6 +1538,7 @@ pub fn extract_text_sections(
         text_layout_info,
         editable_text,
         cursor_style,
+
     ) in extracted_uinodes
         .changed
         .iter()
@@ -1557,6 +1573,7 @@ pub fn extract_text_sections(
             i,
             PositionedGlyph {
                 position,
+                screen_position,
                 atlas_info,
                 section_index,
                 ..
@@ -1595,8 +1612,10 @@ pub fn extract_text_sections(
 
             glyphs.push(ExtractedGlyph {
                 color,
-                translation: *position,
+                translation: screen_position.unwrap_or(*position),
                 rect: atlas_info.rect,
+                screen_aligned: screen_position.is_some(),
+                is_alpha_mask: atlas_info.is_alpha_mask,
             });
 
             if text_layout_info
@@ -1690,6 +1709,7 @@ pub fn extract_text_shadows(
             i,
             PositionedGlyph {
                 position,
+                screen_position,
                 atlas_info,
                 section_index,
                 ..
@@ -1698,8 +1718,10 @@ pub fn extract_text_shadows(
         {
             glyphs.push(ExtractedGlyph {
                 color: shadow.color.into(),
-                translation: *position,
+                translation: screen_position.unwrap_or(*position),
                 rect: atlas_info.rect,
+                screen_aligned: screen_position.is_some(),
+                is_alpha_mask: false,
             });
 
             if text_layout_info.glyphs.get(i + 1).is_none_or(|info| {
@@ -2052,8 +2074,25 @@ fn border_quad_size(size: Vec2, transform: Affine2, anti_alias: bool) -> Vec2 {
 }
 
 #[cfg(test)]
-mod border_quad_tests {
+mod ui_geometry_tests {
     use super::*;
+
+    #[test]
+    fn screen_aligned_glyph_uses_translation_without_reapplying_rotation() {
+        let transform = Affine2::from_scale_angle_translation(
+            Vec2::splat(1.05), -0.14, Vec2::new(14.0, 21.0),
+        );
+        let mut glyph = ExtractedGlyph {
+            color: LinearRgba::WHITE,
+            translation: Vec2::new(1.0, 3.0),
+            rect: Rect::from_corners(Vec2::ZERO, Vec2::splat(10.0)),
+            screen_aligned: true,
+            is_alpha_mask: true,
+        };
+        assert_eq!(glyph.quad_transform(transform), Affine2::from_translation(transform.translation));
+        glyph.screen_aligned = false;
+        assert_eq!(glyph.quad_transform(transform), transform);
+    }
 
     #[test]
     fn border_quad_contains_half_pixel_fringe_under_rotation_and_scale() {
@@ -2102,6 +2141,7 @@ pub mod shader_flags {
     pub const BORDER_BOTTOM: u32 = 2048;
     pub const BORDER_ALL: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
     pub const INVERT: u32 = 4096;
+    pub const GLYPH_ALPHA_MASK: u32 = 8192;
 }
 
 pub fn queue_uinodes(
@@ -2109,7 +2149,7 @@ pub fn queue_uinodes(
     ui_pipeline: Res<UiPipeline>,
     mut pipelines: ResMut<SpecializedRenderPipelines<UiPipeline>>,
     mut transparent_render_phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
-    render_views: Query<(&UiCameraView, Option<&UiAntiAlias>), With<ExtractedView>>,
+    render_views: Query<(&UiCameraView, Option<&UiAntiAlias>, Option<&ResolvedCompositingSpace>), With<ExtractedView>>,
     camera_views: Query<&ExtractedView>,
     pipeline_cache: Res<PipelineCache>,
     draw_functions: Res<DrawFunctions<TransparentUi>>,
@@ -2123,7 +2163,7 @@ pub fn queue_uinodes(
     {
         if current_camera_entity != *extracted_camera_entity {
             current_phase = render_views.get(*extracted_camera_entity).ok().and_then(
-                |(default_camera_view, ui_anti_alias)| {
+                |(default_camera_view, ui_anti_alias, space)| {
                     camera_views
                         .get(default_camera_view.0)
                         .ok()
@@ -2138,6 +2178,7 @@ pub fn queue_uinodes(
                                             None | Some(UiAntiAlias::On)
                                         ),
                                         glyphs: false,
+                                        srgb_compositing: ResolvedCompositingSpace::space(space) == Some(CompositingSpace::Srgb),
                                     };
                                     let shape_pipeline =
                                         pipelines.specialize(&pipeline_cache, &ui_pipeline, shape_key);
@@ -2452,11 +2493,9 @@ pub fn prepare_uinodes(
                             let glyph_rect = glyph.rect;
                             let rect_size = glyph_rect.size();
 
-                            // Specify the corners of the glyph
+                            let transform = glyph.quad_transform(extracted_uinode.transform);
                             let positions = QUAD_VERTEX_POSITIONS.map(|pos| {
-                                extracted_uinode
-                                    .transform
-                                    .transform_point2(glyph.translation + pos * glyph_rect.size())
+                                transform.transform_point2(glyph.translation + pos * rect_size)
                             });
 
                             let vertices = clip_polygon(
@@ -2495,7 +2534,12 @@ pub fn prepare_uinodes(
                                     position: vertex.0.extend(0.).into(),
                                     uv: vertex.1.into(),
                                     color,
-                                    flags: shader_flags::TEXTURED,
+                                    flags: shader_flags::TEXTURED
+                                        | if glyph.is_alpha_mask {
+                                            shader_flags::GLYPH_ALPHA_MASK
+                                        } else {
+                                            0
+                                        },
                                     radius: [[0.0; 4]; 2],
                                     border: [0.0; 4],
                                     size: rect_size.into(),

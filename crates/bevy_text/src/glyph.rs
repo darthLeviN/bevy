@@ -15,6 +15,9 @@ use bevy_reflect::Reflect;
 pub struct PositionedGlyph {
     /// The position of the glyph in the text block's bounding box.
     pub position: Vec2,
+    /// Screen-axis-aligned mask center relative to the text's screen origin,
+    /// when the transform was applied to the outline during rasterization.
+    pub screen_position: Option<Vec2>,
     /// Information about the glyph's atlas.
     pub atlas_info: GlyphAtlasInfo,
     /// The index of the glyph in the [`ComputedTextBlock`](crate::ComputedTextBlock)'s tracked sections.

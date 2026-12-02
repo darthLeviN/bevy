@@ -114,6 +114,23 @@ pub fn init_gradient_pipeline(mut commands: Commands, asset_server: Res<AssetSer
     });
 }
 
+#[cfg(test)]
+#[test]
+fn gradient_pipeline_specializes_encoded_output() {
+    let pipeline = GradientPipeline {
+        view_layout: BindGroupLayoutDescriptor::new("test", &[]),
+        shader: Handle::default(),
+    };
+    for srgb_compositing in [false, true] {
+        let fragment = pipeline.specialize(UiGradientPipelineKey {
+            anti_alias: true, color_space: InterpolationColorSpace::Srgba,
+            target_format: TextureFormat::Rgba8Unorm, srgb_compositing,
+        }).fragment.unwrap();
+        assert_eq!(fragment.shader_defs.contains(&"SRGB_OUTPUT".into()), srgb_compositing);
+        assert!(fragment.shader_defs.contains(&"ANTI_ALIAS".into()));
+    }
+}
+
 pub fn compute_gradient_line_length(angle: f32, size: Vec2) -> f32 {
     let center = 0.5 * size;
     let v = Vec2::new(sin(angle), -cos(angle));
@@ -139,6 +156,7 @@ pub struct UiGradientPipelineKey {
     anti_alias: bool,
     color_space: InterpolationColorSpace,
     pub target_format: TextureFormat,
+    srgb_compositing: bool,
 }
 
 impl SpecializedRenderPipeline for GradientPipeline {
@@ -194,11 +212,12 @@ impl SpecializedRenderPipeline for GradientPipeline {
             InterpolationColorSpace::HsvaLong => "IN_HSV_LONG",
         };
 
-        let shader_defs = if key.anti_alias {
+        let mut shader_defs = if key.anti_alias {
             vec![color_space.into(), "ANTI_ALIAS".into()]
         } else {
             vec![color_space.into()]
         };
+        if key.srgb_compositing { shader_defs.push("SRGB_OUTPUT".into()); }
 
         RenderPipelineDescriptor {
             vertex: VertexState {
@@ -708,7 +727,7 @@ pub fn queue_gradient(
     gradients_pipeline: Res<GradientPipeline>,
     mut pipelines: ResMut<SpecializedRenderPipelines<GradientPipeline>>,
     mut transparent_render_phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
-    render_views: Query<(&UiCameraView, Option<&UiAntiAlias>), With<ExtractedView>>,
+    render_views: Query<(&UiCameraView, Option<&UiAntiAlias>, Option<&ResolvedCompositingSpace>), With<ExtractedView>>,
     camera_views: Query<&ExtractedView>,
     pipeline_cache: Res<PipelineCache>,
     draw_functions: Res<DrawFunctions<TransparentUi>>,
@@ -721,7 +740,7 @@ pub fn queue_gradient(
     {
         if current_camera_entity != *extracted_camera_entity {
             current_phase = render_views.get(*extracted_camera_entity).ok().and_then(
-                |(default_camera_view, ui_anti_alias)| {
+                |(default_camera_view, ui_anti_alias, space)| {
                     camera_views
                         .get(default_camera_view.0)
                         .ok()
@@ -729,7 +748,7 @@ pub fn queue_gradient(
                             transparent_render_phases
                                 .get_mut(&view.retained_view_entity)
                                 .map(|transparent_phase| {
-                                    (view.target_format, ui_anti_alias, transparent_phase)
+                                    (view.target_format, ui_anti_alias, ResolvedCompositingSpace::space(space) == Some(CompositingSpace::Srgb), transparent_phase)
                                 })
                         })
                 },
@@ -737,7 +756,7 @@ pub fn queue_gradient(
             current_camera_entity = *extracted_camera_entity;
         }
 
-        let Some((target_format, ui_anti_alias, transparent_phase)) = current_phase.as_mut() else {
+        let Some((target_format, ui_anti_alias, srgb_compositing, transparent_phase)) = current_phase.as_mut() else {
             continue;
         };
         for (render_entity, gradient) in sub_gradients.iter() {
@@ -748,6 +767,7 @@ pub fn queue_gradient(
                     anti_alias: matches!(ui_anti_alias, None | Some(UiAntiAlias::On)),
                     color_space: gradient.color_space,
                     target_format: *target_format,
+                    srgb_compositing: *srgb_compositing,
                 },
             );
 

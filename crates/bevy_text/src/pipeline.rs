@@ -6,7 +6,7 @@ use bevy_ecs::{
 };
 use bevy_image::prelude::*;
 use bevy_log::warn_once;
-use bevy_math::{Rect, Vec2};
+use bevy_math::{Mat2, Rect, Vec2};
 use bevy_platform::hash::FixedHasher;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use core::hash::BuildHasher;
@@ -352,15 +352,16 @@ impl TextPipeline {
         justify: Justify,
         hinting: FontHinting,
     ) -> Result<(), TextError> {
-        self.update_text_layout_with_pixel_phase(
+        self.update_text_layout_with_raster_transform(
             layout_info, font_atlas_set, textures, computed, scale_cx, bounds, justify, hinting, None,
         )
     }
 
-    /// Like [`Self::update_text_layout_info`], but can rasterize quarter-pixel mask variants.
-    /// `origin_phase` is the fractional screen-pixel position of the text content origin.
-    /// Use only when local text units map 1:1 to physical pixels without rotation.
-    pub fn update_text_layout_with_pixel_phase(
+    /// Like [`Self::update_text_layout_info`], but can rasterize glyphs in screen pixels.
+    /// `raster` combines the local-to-screen linear transform and the fractional
+    /// screen-pixel position of the text content origin. Do not apply the linear
+    /// transform again to glyphs with a [`PositionedGlyph::screen_position`].
+    pub fn update_text_layout_with_raster_transform(
         &mut self,
         layout_info: &mut TextLayoutInfo,
         font_atlas_set: &mut FontAtlasSet,
@@ -370,7 +371,7 @@ impl TextPipeline {
         bounds: TextBounds,
         justify: Justify,
         hinting: FontHinting,
-        origin_phase: Option<Vec2>,
+        raster: Option<(Mat2, Vec2)>,
     ) -> Result<(), TextError> {
         computed.needs_rerender = false;
         layout_info.clear();
@@ -390,6 +391,10 @@ impl TextPipeline {
                         let font_size = run.font_size();
                         let coords = run.normalized_coords();
                         let variations_hash = FixedHasher.hash_one(coords);
+                        let raster = raster.filter(|_| font_smoothing == FontSmoothing::AntiAliased);
+                        let transformed = raster.is_some_and(|(matrix, _)| matrix != Mat2::IDENTITY);
+                        // Grid-fitting a glyph before rotating or scaling it fits the wrong grid.
+                        let hinting = if transformed { FontHinting::Disabled } else { hinting };
                         let font_atlas_key = FontAtlasKey {
                             id: font.data.id() as u32,
                             index: font.index,
@@ -413,14 +418,18 @@ impl TextPipeline {
                             };
 
                             let glyph_pos = Vec2::new(glyph.x, glyph.y);
-                            let (key, quad_origin) = match (font_smoothing, origin_phase) {
-                                (FontSmoothing::AntiAliased, Some(phase)) => {
-                                    let (key, anchor) = GlyphCacheKey::positioned(glyph_id, glyph_pos + phase);
-                                    (key, anchor - phase)
-                                }
-                                (FontSmoothing::AntiAliased, None) => (GlyphCacheKey::new(glyph_id), glyph_pos),
-                                (FontSmoothing::None, _) => (GlyphCacheKey::new(glyph_id), glyph_pos.floor()),
+                            let (key, mut quad_origin) = if let Some((matrix, phase)) = raster {
+                                let (key, anchor) = GlyphCacheKey::positioned(glyph_id, matrix * glyph_pos + phase);
+                                (key.with_transform(matrix), anchor - phase)
+                            } else {
+                                let origin = if font_smoothing == FontSmoothing::None {
+                                    glyph_pos.floor()
+                                } else {
+                                    glyph_pos
+                                };
+                                (GlyphCacheKey::new(glyph_id), origin)
                             };
+                            let mut screen_aligned = transformed;
                             let font_atlases = font_atlas_set.entry(font_atlas_key).or_default();
 
                             let atlas_info = match get_glyph_atlas_info(font_atlases, key) {
@@ -440,20 +449,32 @@ impl TextPipeline {
                                                 .build(),
                                         );
                                     }
-                                    add_positioned_glyph_to_atlas(
-                                        font_atlases,
-                                        textures,
-                                        maybe_scaler.as_mut().unwrap(),
-                                        font_smoothing,
-                                        key,
-                                    )?
+                                    let scaler = maybe_scaler.as_mut().unwrap();
+                                    match add_positioned_glyph_to_atlas(
+                                        font_atlases, textures, scaler, font_smoothing, key,
+                                    ) {
+                                        Err(TextError::FailedToGetGlyphImage(_)) if transformed => {
+                                            screen_aligned = false;
+                                            quad_origin = glyph_pos;
+                                            let key = GlyphCacheKey::new(glyph_id);
+                                            match get_glyph_atlas_info(font_atlases, key) {
+                                                Some(info) => info,
+                                                None => add_positioned_glyph_to_atlas(
+                                                    font_atlases, textures, scaler, font_smoothing, key,
+                                                )?,
+                                            }
+                                        }
+                                        result => result?,
+                                    }
                                 }
                             };
 
                             let size = atlas_info.rect.size();
 
+                            let center = size * 0.5 + quad_origin + atlas_info.offset;
                             layout_info.glyphs.push(PositionedGlyph {
-                                position: size / 2. + quad_origin + atlas_info.offset,
+                                position: if screen_aligned { glyph_pos } else { center },
+                                screen_position: screen_aligned.then_some(center),
                                 atlas_info,
                                 section_index,
                                 line_index: line_index as u32,

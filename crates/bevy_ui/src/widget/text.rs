@@ -9,7 +9,7 @@ use bevy_ecs::{
     change_detection::DetectChanges,
     component::Component,
     entity::Entity,
-    query::{Has, With},
+    query::With,
     reflect::ReflectComponent,
     system::{Query, Res, ResMut},
     world::Ref,
@@ -41,7 +41,7 @@ pub struct TextNodeFlags {
     /// This is cached separately from [`ContentSize`] because the UI layout system moves the
     /// measure from [`ContentSize`] into Taffy's node context.
     no_wrap_measure: Option<Vec2>,
-    raster_origin_phase: Option<Vec2>,
+    raster_transform: Option<(Mat2, Vec2)>,
 }
 
 impl Default for TextNodeFlags {
@@ -50,7 +50,7 @@ impl Default for TextNodeFlags {
             needs_measure_fn: true,
             needs_recompute: true,
             no_wrap_measure: None,
-            raster_origin_phase: None,
+            raster_transform: None,
         }
     }
 }
@@ -68,13 +68,17 @@ impl TextNodeFlags {
     }
 }
 
-/// Opt into quarter-pixel glyph rasterization for unscaled, unrotated UI text.
+/// Opt into quarter-pixel glyph rasterization for UI text.
 ///
 /// Instead of filtering a shifted atlas bitmap, this rasterizes the glyph at
 /// its fractional physical-pixel position and draws the resulting mask 1:1.
 #[derive(Component, Clone, Debug, Default, Reflect)]
 #[reflect(Component, Default, Debug)]
-pub struct SubpixelText;
+pub struct SubpixelText {
+    /// Apply scale and rotation to outlines before rasterization. Enable only
+    /// for static transforms: each distinct matrix creates new atlas entries.
+    pub rasterize_transforms: bool,
+}
 
 /// The top-level UI text component.
 ///
@@ -408,21 +412,24 @@ pub fn text_system(
         &mut ComputedTextBlock,
         Ref<FontHinting>,
         &UiGlobalTransform,
-        Has<SubpixelText>,
+        Option<&SubpixelText>,
     )>,
     mut scale_cx: ResMut<ScaleCx>,
 ) {
     for (node, block, mut text_layout_info, mut text_flags, mut computed, hinting, transform, subpixel) in
         &mut text_query
     {
-        let origin_phase = (subpixel && transform.matrix2 == Mat2::IDENTITY).then(|| {
-            let origin = transform.translation + node.content_box().min;
-            origin - origin.floor()
+        let raster = subpixel.and_then(|settings| {
+            let matrix = transform.matrix2;
+            let origin = transform.transform_point2(node.content_box().min);
+            (matrix == Mat2::IDENTITY
+                || (settings.rasterize_transforms && matrix.is_finite() && matrix.determinant() != 0.0))
+                .then(|| (matrix, origin - origin.floor()))
         });
         if node.is_changed()
             || text_flags.needs_recompute
             || hinting.is_changed()
-            || text_flags.raster_origin_phase != origin_phase
+            || text_flags.raster_transform != raster
         {
             // Skip the text node if it is waiting for a new measure func
             if text_flags.needs_measure_fn {
@@ -437,7 +444,7 @@ pub fn text_system(
                 TextBounds::new(content_box_size.x, content_box_size.y)
             };
 
-            match text_pipeline.update_text_layout_with_pixel_phase(
+            match text_pipeline.update_text_layout_with_raster_transform(
                 &mut text_layout_info,
                 &mut font_atlas_set,
                 &mut textures,
@@ -446,7 +453,7 @@ pub fn text_system(
                 physical_node_size,
                 block.justify,
                 *hinting,
-                origin_phase,
+                raster,
             ) {
                 Err(
                     TextError::NoSuchFont
@@ -459,7 +466,7 @@ pub fn text_system(
                 Err(e @ TextError::FailedToGetGlyphImage(_)) => {
                     warn_once!("{e}.");
                     text_flags.needs_recompute = false;
-                    text_flags.raster_origin_phase = origin_phase;
+                    text_flags.raster_transform = raster;
                     text_layout_info.clear();
                 }
                 Err(
@@ -472,7 +479,7 @@ pub fn text_system(
                 }
                 Ok(()) => {
                     text_flags.needs_recompute = false;
-                    text_flags.raster_origin_phase = origin_phase;
+                    text_flags.raster_transform = raster;
                 }
             }
         }
