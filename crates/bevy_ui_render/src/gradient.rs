@@ -122,12 +122,20 @@ fn gradient_pipeline_specializes_encoded_output() {
         shader: Handle::default(),
     };
     for srgb_compositing in [false, true] {
-        let fragment = pipeline.specialize(UiGradientPipelineKey {
-            anti_alias: true, color_space: InterpolationColorSpace::Srgba,
-            target_format: TextureFormat::Rgba8Unorm, srgb_compositing,
-        }).fragment.unwrap();
-        assert_eq!(fragment.shader_defs.contains(&"SRGB_OUTPUT".into()), srgb_compositing);
-        assert!(fragment.shader_defs.contains(&"ANTI_ALIAS".into()));
+        for combined_border in [false, true] {
+            let descriptor = pipeline.specialize(UiGradientPipelineKey {
+                anti_alias: true, color_space: InterpolationColorSpace::Srgba,
+                target_format: TextureFormat::Rgba8Unorm, srgb_compositing, combined_border,
+            });
+            let attributes = &descriptor.vertex.buffers[0].attributes;
+            assert_eq!(attributes.len(), 16);
+            assert_eq!(attributes[15].shader_location, 15);
+            assert_eq!(attributes[15].format, VertexFormat::Float32x4);
+            let fragment = descriptor.fragment.unwrap();
+            assert_eq!(fragment.shader_defs.contains(&"SRGB_OUTPUT".into()), srgb_compositing);
+            assert_eq!(fragment.shader_defs.contains(&"COMBINED_BORDER_PIPELINE".into()), combined_border);
+            assert!(fragment.shader_defs.contains(&"ANTI_ALIAS".into()));
+        }
     }
 }
 
@@ -157,6 +165,7 @@ pub struct UiGradientPipelineKey {
     color_space: InterpolationColorSpace,
     pub target_format: TextureFormat,
     srgb_compositing: bool,
+    combined_border: bool,
 }
 
 impl SpecializedRenderPipeline for GradientPipeline {
@@ -196,6 +205,8 @@ impl SpecializedRenderPipeline for GradientPipeline {
                 VertexFormat::Float32x4,
                 // hint
                 VertexFormat::Float32,
+                // uniform solid border color
+                VertexFormat::Float32x4,
             ],
         );
         let color_space = match key.color_space {
@@ -218,6 +229,7 @@ impl SpecializedRenderPipeline for GradientPipeline {
             vec![color_space.into()]
         };
         if key.srgb_compositing { shader_defs.push("SRGB_OUTPUT".into()); }
+        if key.combined_border { shader_defs.push("COMBINED_BORDER_PIPELINE".into()); }
 
         RenderPipelineDescriptor {
             vertex: VertexState {
@@ -250,6 +262,7 @@ pub enum ResolvedGradient {
 }
 
 pub struct ExtractedGradient {
+    pub combined_border: Option<LinearRgba>,
     pub stack_index: u32,
     pub transform: Affine2,
     pub rect: Rect,
@@ -359,6 +372,65 @@ fn compute_color_stops(
     extracted_color_stops
 }
 
+#[cfg(test)]
+#[test]
+fn combined_border_eligibility() {
+    use bevy_color::Color;
+    let node = ComputedNode { border: BorderRect::all(2.0), ..default() };
+    let gradient = BackgroundGradient(vec![Gradient::Linear(LinearGradient {
+        stops: vec![Color::WHITE.into(), Color::BLACK.into()], ..default()
+    })]);
+    let border = BorderColor::all(Color::WHITE);
+    let eligible = |g, bg, image, border_gradient, border| {
+        combined_gradient_border(&node, g, border_gradient, border, bg, image, None).is_some()
+    };
+    assert!(eligible(Some(&gradient), None, None, None, Some(&border)));
+    assert!(!eligible(None, None, None, None, Some(&border)));
+    let image = ImageNode::default();
+    let border_gradient = BorderGradient::default();
+    let background = BackgroundColor(Color::WHITE);
+    assert!(!eligible(Some(&gradient), None, Some(&image), None, Some(&border)));
+    assert!(!eligible(Some(&gradient), None, None, Some(&border_gradient), Some(&border)));
+    assert!(!eligible(Some(&gradient), Some(&background), None, None, Some(&border)));
+    let mut uneven = border;
+    uneven.left = Color::BLACK;
+    assert!(!eligible(Some(&gradient), None, None, None, Some(&uneven)));
+    let mut multiple = gradient.clone();
+    multiple.0.push(multiple.0[0].clone());
+    assert!(!eligible(Some(&multiple), None, None, None, Some(&border)));
+    let mut translucent = gradient.clone();
+    if let Gradient::Linear(g) = &mut translucent.0[0] {
+        g.stops[0].color = Color::NONE;
+    }
+    assert!(!eligible(Some(&translucent), None, None, None, Some(&border)));
+}
+
+pub(crate) fn combined_gradient_border(
+    node: &ComputedNode,
+    background: Option<&BackgroundGradient>,
+    border_gradient: Option<&BorderGradient>,
+    border: Option<&BorderColor>,
+    background_color: Option<&BackgroundColor>,
+    image: Option<&ImageNode>,
+    triangle: Option<&UiTriangle>,
+) -> Option<LinearRgba> {
+    if node.border() == BorderRect::ZERO || border_gradient.is_some() || image.is_some()
+        || triangle.is_some() || background_color.is_some_and(|color| !color.0.is_fully_transparent())
+    {
+        return None;
+    }
+    let [gradient] = background?.0.as_slice() else { return None };
+    let opaque = match gradient {
+        Gradient::Linear(g) => !g.stops.is_empty() && g.stops.iter().all(|s| s.color.is_fully_opaque()),
+        Gradient::Radial(g) => !g.stops.is_empty() && g.stops.iter().all(|s| s.color.is_fully_opaque()),
+        Gradient::Conic(g) => !g.stops.is_empty() && g.stops.iter().all(|s| s.color.is_fully_opaque()),
+    };
+    let border = border?;
+    let color = border.left.to_linear();
+    (opaque && !color.is_fully_transparent() && color == border.top.to_linear()
+        && color == border.right.to_linear() && color == border.bottom.to_linear()).then_some(color)
+}
+
 pub fn extract_gradients(
     mut commands: Commands,
     mut extracted_gradients: ResMut<ExtractedGradients>,
@@ -374,6 +446,10 @@ pub fn extract_gradients(
                 &InheritedVisibility,
                 Option<&CalculatedClip>,
                 AnyOf<(&BackgroundGradient, &BorderGradient)>,
+                Option<&BorderColor>,
+                Option<&BackgroundColor>,
+                Option<&ImageNode>,
+                Option<&UiTriangle>,
             ),
             Or<(
                 Changed<ComputedNode>,
@@ -385,6 +461,10 @@ pub fn extract_gradients(
                 Changed<CalculatedClip>,
                 Changed<BackgroundGradient>,
                 Changed<BorderGradient>,
+                Changed<BorderColor>,
+                Changed<BackgroundColor>,
+                Changed<ImageNode>,
+                Changed<UiTriangle>,
             )>,
         >,
     >,
@@ -399,6 +479,10 @@ pub fn extract_gradients(
             &InheritedVisibility,
             Option<&CalculatedClip>,
             AnyOf<(&BackgroundGradient, &BorderGradient)>,
+            Option<&BorderColor>,
+            Option<&BackgroundColor>,
+            Option<&ImageNode>,
+            Option<&UiTriangle>,
         )>,
     >,
     (
@@ -411,6 +495,10 @@ pub fn extract_gradients(
         mut removed_calculated_clip_query,
         mut removed_background_gradient_query,
         mut removed_border_gradient_query,
+        mut removed_border_color_query,
+        mut removed_background_color_query,
+        mut removed_image_node_query,
+        mut removed_triangle_query,
     ): (
         Extract<RemovedComponents<ComputedNode>>,
         Extract<RemovedComponents<ComputedStackIndex>>,
@@ -421,6 +509,10 @@ pub fn extract_gradients(
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<BackgroundGradient>>,
         Extract<RemovedComponents<BorderGradient>>,
+        Extract<RemovedComponents<BorderColor>>,
+        Extract<RemovedComponents<BackgroundColor>>,
+        Extract<RemovedComponents<ImageNode>>,
+        Extract<RemovedComponents<UiTriangle>>,
     ),
     camera_map: Extract<UiCameraMap>,
     mut nodes_processed_this_frame: Local<MainEntityHashSet>,
@@ -428,6 +520,8 @@ pub fn extract_gradients(
     nodes_processed_this_frame.clear();
     let mut camera_mapper = camera_map.get_mapper();
     let mut sorted_stops = vec![];
+    let removed_background_gradients: Vec<_> = removed_background_gradient_query.read().collect();
+    let removed_border_gradients: Vec<_> = removed_border_gradient_query.read().collect();
 
     for (
         entity,
@@ -439,9 +533,18 @@ pub fn extract_gradients(
         inherited_visibility,
         clip,
         (gradient, gradient_border),
+        border_color,
+        background_color,
+        image,
+        triangle,
     ) in gradients_query.iter().chain(
-        removed_calculated_clip_query
-            .read()
+        removed_calculated_clip_query.read()
+            .chain(removed_border_color_query.read())
+            .chain(removed_background_color_query.read())
+            .chain(removed_image_node_query.read())
+            .chain(removed_triangle_query.read())
+            .chain(removed_background_gradients.iter().copied())
+            .chain(removed_border_gradients.iter().copied())
             .filter_map(|entity| unfilitered_gradients_query.get(entity).ok()),
     ) {
         let main_entity = MainEntity::from(entity);
@@ -468,6 +571,9 @@ pub fn extract_gradients(
             *camera_entity = extracted_camera_entity;
         }
 
+        let combined_border = combined_gradient_border(
+            uinode, gradient, gradient_border, border_color, background_color, image, triangle,
+        );
         for (gradients, node_type) in [
             (gradient.map(|g| &g.0), NodeType::Rect),
             (gradient_border.map(|g| &g.0), NodeType::Border(BORDER_ALL)),
@@ -475,6 +581,13 @@ pub fn extract_gradients(
         .iter()
         .filter_map(|(g, n)| g.map(|g| (g, *n)))
         {
+            // Background gradients paint under translucent borders, just like a
+            // CSS border-box background. Border gradients still paint only the ring.
+            let paint_inset = if matches!(node_type, NodeType::Border(_)) || combined_border.is_some() {
+                uinode.border
+            } else {
+                BorderRect::ZERO
+            };
             for gradient in gradients.iter() {
                 if gradient.is_empty() {
                     continue;
@@ -505,6 +618,7 @@ pub fn extract_gradients(
                         .insert(
                             commands.spawn_empty().id(),
                             ExtractedGradient {
+                                combined_border: if matches!(node_type, NodeType::Rect) { combined_border } else { None },
                                 stack_index: stack_index.0,
                                 transform: transform.into(),
                                 stops: extracted_stops,
@@ -515,7 +629,7 @@ pub fn extract_gradients(
                                 clip: clip.cloned(),
                                 node_type,
                                 border_radius: uinode.border_radius,
-                                border: uinode.border,
+                                border: paint_inset,
                                 resolved_gradient: ResolvedGradient::Linear { angle: 0.0 },
                                 color_space: gradient.get_color_space(),
                             },
@@ -548,6 +662,7 @@ pub fn extract_gradients(
                             .insert(
                                 commands.spawn_empty().id(),
                                 ExtractedGradient {
+                                    combined_border: if matches!(node_type, NodeType::Rect) { combined_border } else { None },
                                     stack_index: stack_index.0,
                                     transform: transform.into(),
                                     stops: extracted_stops,
@@ -558,7 +673,7 @@ pub fn extract_gradients(
                                     clip: clip.cloned(),
                                     node_type,
                                     border_radius: uinode.border_radius,
-                                    border: uinode.border,
+                                    border: paint_inset,
                                     resolved_gradient: ResolvedGradient::Linear { angle: *angle },
                                     color_space: *color_space,
                                 },
@@ -607,6 +722,7 @@ pub fn extract_gradients(
                             .insert(
                                 commands.spawn_empty().id(),
                                 ExtractedGradient {
+                                    combined_border: if matches!(node_type, NodeType::Rect) { combined_border } else { None },
                                     stack_index: stack_index.0,
                                     transform: transform.into(),
                                     stops: computed_stops,
@@ -617,7 +733,7 @@ pub fn extract_gradients(
                                     clip: clip.cloned(),
                                     node_type,
                                     border_radius: uinode.border_radius,
-                                    border: uinode.border,
+                                    border: paint_inset,
                                     resolved_gradient: ResolvedGradient::Radial { center: c, size },
                                     color_space: *color_space,
                                 },
@@ -668,6 +784,7 @@ pub fn extract_gradients(
                             .insert(
                                 commands.spawn_empty().id(),
                                 ExtractedGradient {
+                                    combined_border: if matches!(node_type, NodeType::Rect) { combined_border } else { None },
                                     stack_index: stack_index.0,
                                     transform: transform.into(),
                                     stops: extracted_color_stops,
@@ -678,7 +795,7 @@ pub fn extract_gradients(
                                     clip: clip.cloned(),
                                     node_type,
                                     border_radius: uinode.border_radius,
-                                    border: uinode.border,
+                                    border: paint_inset,
                                     resolved_gradient: ResolvedGradient::Conic {
                                         start: *start,
                                         center: g_start,
@@ -702,8 +819,8 @@ pub fn extract_gradients(
         .chain(removed_computed_ui_render_target_info_query.read())
         .chain(removed_ui_global_transform_query.read())
         .chain(removed_inherited_visibility_query.read())
-        .chain(removed_background_gradient_query.read())
-        .chain(removed_border_gradient_query.read())
+        .chain(removed_background_gradients)
+        .chain(removed_border_gradients)
     {
         let main_entity = MainEntity::from(main_entity);
         if nodes_processed_this_frame.contains(&main_entity) {
@@ -768,6 +885,7 @@ pub fn queue_gradient(
                     color_space: gradient.color_space,
                     target_format: *target_format,
                     srgb_compositing: *srgb_compositing,
+                    combined_border: gradient.combined_border.is_some(),
                 },
             );
 
@@ -807,6 +925,7 @@ struct UiGradientVertex {
     end_len: f32,
     end_color: [f32; 4],
     hint: f32,
+    border_color: [f32; 4],
 }
 
 fn convert_color_to_space(color: LinearRgba, space: InterpolationColorSpace) -> [f32; 4] {
@@ -897,7 +1016,7 @@ pub fn prepare_gradient(
 
                     let rect_size = uinode_rect.size();
 
-                    let quad_size = if matches!(gradient.node_type, NodeType::Border(_)) {
+                    let quad_size = if matches!(gradient.node_type, NodeType::Border(_)) || gradient.combined_border.is_some() {
                         border_quad_size(
                             rect_size,
                             gradient.transform,
@@ -973,7 +1092,7 @@ pub fn prepare_gradient(
                             convert_color_to_space(start_stop.0, gradient.color_space);
                         let end_color = convert_color_to_space(end_stop.0, gradient.color_space);
                         let mut stop_flags = flags;
-                        if 0. < start_stop.1 && (stop_index == 0 || segment_count == 0) {
+                        if (gradient.combined_border.is_some() || 0. < start_stop.1) && segment_count == 0 {
                             stop_flags |= shader_flags::FILL_START;
                         }
                         if stop_index == gradient.stops.len() - 2 {
@@ -1001,6 +1120,7 @@ pub fn prepare_gradient(
                                 end_len: end_stop.1,
                                 end_color,
                                 hint: start_stop.2,
+                                border_color: gradient.combined_border.unwrap_or(LinearRgba::NONE).to_f32_array(),
                             });
                         }
 

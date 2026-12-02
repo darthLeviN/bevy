@@ -122,8 +122,11 @@ pub mod prelude {
 pub mod stack_z_offsets {
     pub const BOX_SHADOW: f32 = -0.1;
     pub const BACKGROUND_COLOR: f32 = 0.0;
-    pub const BORDER: f32 = 0.01;
-    pub const GRADIENT: f32 = 0.02;
+    pub const GRADIENT: f32 = 0.01;
+    pub const BORDER: f32 = 0.02;
+    // Background gradients can reach the outer edge of the border box.
+    // Keep them below even translucent solid borders.
+    const _: () = assert!(BACKGROUND_COLOR < GRADIENT && GRADIENT < BORDER);
     pub const BORDER_GRADIENT: f32 = 0.03;
     pub const IMAGE: f32 = 0.04;
     pub const MATERIAL: f32 = 0.05;
@@ -1097,6 +1100,11 @@ pub fn extract_uinode_borders(
             Option<&CalculatedClip>,
             &ComputedUiTargetCamera,
             AnyOf<(&BorderColor, &Outline)>,
+            Option<&BackgroundGradient>,
+            Option<&BorderGradient>,
+            Option<&BackgroundColor>,
+            Option<&ImageNode>,
+            Option<&UiTriangle>,
         )>,
     >,
     camera_map: Extract<UiCameraMap>,
@@ -1115,6 +1123,11 @@ pub fn extract_uinode_borders(
         maybe_clip,
         camera,
         (maybe_border_color, maybe_outline),
+        background_gradient,
+        border_gradient,
+        background_color,
+        image_node,
+        triangle,
     ) in extracted_uinodes
         .changed
         .iter()
@@ -1131,6 +1144,7 @@ pub fn extract_uinode_borders(
 
         // Don't extract borders with zero width along all edges
         if computed_node.border() != BorderRect::ZERO
+            && gradient::combined_gradient_border(computed_node, background_gradient, border_gradient, maybe_border_color, background_color, image_node, triangle).is_none()
             && let Some(border_color) = maybe_border_color
         {
             let border_colors = [

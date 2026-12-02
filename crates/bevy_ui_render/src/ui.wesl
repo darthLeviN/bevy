@@ -199,12 +199,53 @@ fn nearest_border_active(point_vs_mid: vec2<f32>, size: vec2<f32>, width: vec4<f
         (has_width.w && enabled(flags, BORDER_BOTTOM) && min_dist == distance.w);
 }
 
-/// get alpha for antialiasing for sdf
-fn antialias(distance: f32) -> f32 {
-    // Scale the signed-distance transition to one screen pixel. A fixed local-space
-    // width aliases when UI nodes are rotated or non-uniformly scaled.
-    let pixel_width = max(fwidth(distance), 1e-4);
-    return saturate(0.5 - distance / pixel_width);
+
+/// Coverage of the pixel square by the local tangent of the SDF edge.
+fn antialias_fill(distance: f32) -> f32 {
+    let dx = abs(dpdx(distance));
+    let dy = abs(dpdy(distance));
+    let major = max(max(dx, dy), 1e-4);
+    let minor = min(dx, dy);
+    let t = max(0.5 * (major + minor) - abs(distance), 0.0);
+    let tail = t * t / (2.0 * major * max(minor, 1e-4));
+    let middle = (t - 0.5 * minor) / major;
+    let outside = saturate(select(middle, tail, t < minor));
+    return select(outside, 1.0 - outside, distance < 0.0);
+}
+
+fn rounded_box_hits(point: vec2<f32>, pixel_x: vec2<f32>, pixel_y: vec2<f32>,
+                    size: vec2<f32>, radius_x: vec4<f32>, radius_y: vec4<f32>,
+                    border: vec4<f32>) -> vec2<f32> {
+    let has_hole = all(size > border.xy + border.zw);
+    var outer_hits = 0.0;
+    for (var y = 0u; y < 4u; y++) {
+        for (var x = 0u; x < 4u; x++) {
+            let offset = (vec2<f32>(f32(x), f32(y)) + 0.5) * 0.25 - 0.5;
+            let p = point + offset.x * pixel_x + offset.y * pixel_y;
+            if sd_rounded_box(p, size, radius_x, radius_y) < 0.0 {
+                outer_hits += 1.0;
+            }
+        }
+    }
+    let outer = outer_hits / 16.0;
+    if !has_hole || outer == 0.0 {
+        return vec2<f32>(outer, 0.0);
+    }
+
+    // Only the opening side of the inner edge fades. Leave the outer curve
+    // on its original subpixel coverage so this can't square off the corners.
+    let depth = -sd_inset_rounded_box(point, size, radius_x, radius_y, border);
+    if depth <= 0.0 {
+        return vec2<f32>(outer, 0.0);
+    }
+    let dx = sd_inset_rounded_box(point + 0.5 * pixel_x, size, radius_x, radius_y, border)
+           - sd_inset_rounded_box(point - 0.5 * pixel_x, size, radius_x, radius_y, border);
+    let dy = sd_inset_rounded_box(point + 0.5 * pixel_y, size, radius_x, radius_y, border)
+           - sd_inset_rounded_box(point - 0.5 * pixel_y, size, radius_x, radius_y, border);
+    // Keep a fractional-pixel transition at curved edges without restoring
+    // the half-opacity spill into the first pixel of an aligned opening.
+    let width = max(0.8 * length(vec2<f32>(dx, dy)), 1e-4);
+    return vec2<f32>(outer, outer * smoothstep(0.0, width, depth));
 }
 
 fn draw_uinode(
@@ -225,9 +266,7 @@ fn draw_uinode(
         mask = select(0.0, 1.0, nearest_border_active(point, size, border, flags));
     }
 
-    // Differentiate the two boundaries separately. The distance to the
-    // ring itself has a cusp that gives unstable widths on thin borders.
-    // Keep derivatives outside the potentially non-uniform border branch.
+    // Derivatives must be evaluated before branching on the node shape.
     @if(ANTI_ALIAS)
     let axis_width = max(fwidth(point), vec2<f32>(1e-4));
     @if(ANTI_ALIAS)
@@ -238,11 +277,16 @@ fn draw_uinode(
     let square_fill = !is_border && !enabled(flags, INVERT) && all(border == vec4<f32>(0.0))
         && all(min(radius_x, radius_y) == vec4<f32>(0.0));
     @if(ANTI_ALIAS)
-    let coverage = select(antialias(outer), square_edges.x * square_edges.y, square_fill) - select(
-        0.0,
-        antialias(inner),
-        is_border && all(size > border.xy + border.zw),
-    );
+    let pixel_x = dpdx(point);
+    @if(ANTI_ALIAS)
+    let pixel_y = dpdy(point);
+    @if(ANTI_ALIAS)
+    var coverage = select(antialias_fill(outer), square_edges.x * square_edges.y, square_fill);
+    @if(ANTI_ALIAS)
+    if is_border {
+        let hits = rounded_box_hits(point, pixel_x, pixel_y, size, radius_x, radius_y, border);
+        coverage = hits.x - hits.y;
+    }
     @else
     let coverage = 1.0 - step(0.0, select(outer, max(outer, -inner), is_border));
     return vec4(color.rgb, saturate(color.a * coverage * mask));

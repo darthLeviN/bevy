@@ -1,5 +1,5 @@
 import bevy_render::view::View;
-import package::ui::{draw_uinode, ui_output};
+import package::ui::{draw_uinode, ui_output, sd_rounded_box, sd_inset_rounded_box, rounded_box_hits};
 
 import bevy_render::color_operations::{
     mix_oklch,
@@ -35,6 +35,7 @@ const BORDER_RIGHT: u32 = 1024u;
 const BORDER_BOTTOM: u32 = 2048u;
 const BORDER_ANY: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
 
+
 fn enabled(flags: u32, mask: u32) -> bool {
     return (flags & mask) != 0u;
 }
@@ -58,6 +59,7 @@ struct GradientVertexOutput {
     @location(11) @interpolate(flat) end_len: f32,
     @location(12) @interpolate(flat) end_color: vec4<f32>,
     @location(13) @interpolate(flat) hint: f32,
+    @location(14) @interpolate(flat) border_color: vec4<f32>,
     @builtin(position) position: vec4<f32>,
 };
 
@@ -81,7 +83,8 @@ fn vertex(
     @location(11) @interpolate(flat) start_len: f32,
     @location(12) @interpolate(flat) end_len: f32,
     @location(13) @interpolate(flat) end_color: vec4<f32>,
-    @location(14) @interpolate(flat) hint: f32
+    @location(14) @interpolate(flat) hint: f32,
+    @location(15) border_color: vec4<f32>
 ) -> GradientVertexOutput {
     var out: GradientVertexOutput;
     out.position = view.clip_from_world * vec4(vertex_position, 1.0);
@@ -99,6 +102,7 @@ fn vertex(
     out.end_color = end_color;
     out.g_start = g_start;
     out.hint = hint;
+    out.border_color = border_color;
 
     return out;
 }
@@ -124,6 +128,32 @@ fn fragment(in: GradientVertexOutput) -> @location(0) vec4<f32> {
         in.flags
     );
 
+    @if(COMBINED_BORDER_PIPELINE) {
+        @if(ANTI_ALIAS)
+        let hits = rounded_box_hits(in.point, dpdx(in.point), dpdy(in.point), in.size, in.radius_x, in.radius_y, in.border);
+        @if(ANTI_ALIAS)
+        let outer = hits.x;
+        @if(ANTI_ALIAS)
+        let stroke = hits.x - hits.y;
+        @if(!ANTI_ALIAS)
+        let outer = select(0.0, 1.0, sd_rounded_box(in.point, in.size, in.radius_x, in.radius_y) < 0.0);
+        @if(!ANTI_ALIAS)
+        let stroke = select(outer, 0.0, all(in.size > in.border.xy + in.border.zw)
+            && sd_inset_rounded_box(in.point, in.size, in.radius_x, in.radius_y, in.border) < 0.0);
+        let owns = (g_distance >= in.start_len || enabled(in.flags, FILL_START))
+            && (g_distance < in.end_len || enabled(in.flags, FILL_END));
+        var fill = gradient_color;
+        if in.start_len == in.end_len {
+            fill = select(convert_to_linear_rgba(in.start_color), convert_to_linear_rgba(in.end_color), g_distance >= in.end_len);
+        }
+        // Blend in the same output space as the existing straight-alpha pipeline.
+        let background = ui_output(fill);
+        let border = ui_output(in.border_color);
+        let border_weight = select(0.0, stroke / max(outer, 1e-6), outer > 0.0);
+        let rgb = mix(background.rgb, border.rgb, border.a * border_weight);
+        return vec4(rgb, select(0.0, outer, owns));
+    }
+    @if(!COMBINED_BORDER_PIPELINE)
     return ui_output(draw_uinode(gradient_color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags));
 }
 
