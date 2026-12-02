@@ -1998,6 +1998,16 @@ pub fn extract_text_decorations(
                     .map(|uc| uc.0)
                     .unwrap_or(text_color.0)
                     .to_linear();
+                let mut size = run.underline_size();
+                let mut underline_transform =
+                    transform * Affine2::from_translation(run.underline_position());
+                // Upright, unscaled underlines use crisp device-pixel rectangles.
+                // Keep the local geometry for transformed text.
+                if underline_transform.matrix2 == Affine2::IDENTITY.matrix2 {
+                    let origin = (underline_transform.translation - 0.5 * size).round();
+                    size = size.round().max(Vec2::ONE);
+                    underline_transform.translation = origin + 0.5 * size;
+                }
 
                 extracted_uinodes
                     .uinodes
@@ -2010,13 +2020,12 @@ pub fn extract_text_decorations(
                             z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_STRIKETHROUGH,
                             clip: clip.clone(),
                             image: AssetId::default(),
-                            transform: transform
-                                * Affine2::from_translation(run.underline_position()),
+                            transform: underline_transform,
                             item: ExtractedUiItem::Node {
                                 color,
                                 rect: Rect {
                                     min: Vec2::ZERO,
-                                    max: run.underline_size(),
+                                    max: size,
                                 },
                                 atlas_scaling: None,
                                 flip_x: false,

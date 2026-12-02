@@ -492,7 +492,14 @@ impl TextPipeline {
                             strikethrough_y: glyph_run.baseline()
                                 - run.metrics().strikethrough_offset,
                             strikethrough_thickness: run.metrics().strikethrough_size,
-                            underline_y: glyph_run.baseline() - run.metrics().underline_offset,
+                            // Keep the thin automatic underline close to the baseline even
+                            // when the font specifies a heavy, deeply offset stroke.
+                            underline_y: glyph_run.baseline()
+                                - if run.metrics().underline_size > layout_info.scale_factor {
+                                    run.metrics().underline_offset.max(-layout_info.scale_factor)
+                                } else {
+                                    run.metrics().underline_offset
+                                },
                             underline_thickness: run.metrics().underline_size.min(layout_info.scale_factor),
                         });
                     }
