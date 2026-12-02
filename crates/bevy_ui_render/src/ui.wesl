@@ -13,6 +13,8 @@ const BORDER_BOTTOM: u32 = 2048u;
 const BORDER_ANY: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
 const INVERT: u32 = 4096u;
 const GLYPH_ALPHA_MASK: u32 = 8192u;
+const TRIANGLE: u32 = 16384u;
+const TRIANGLE_DOWN: u32 = 32768u;
 
 
 fn enabled(flags: u32, mask: u32) -> bool {
@@ -254,7 +256,17 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // This allows us to draw both textured and untextured shapes together in the same batch.
     let color = select(in.color, in.color * texture_color, enabled(in.flags, TEXTURED));
 
-    return ui_output(draw_uinode(color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags));
+    // Compute derivatives before branching on the per-node shape flag.
+    let p = vec2(in.point.x, select(in.point.y, -in.point.y, enabled(in.flags, TRIANGLE_DOWN)));
+    let half_size = max(in.size * 0.5 - vec2<f32>(1.0), vec2<f32>(0.001));
+    let side = (abs(p.x) * half_size.y * 2.0 - (p.y + half_size.y) * half_size.x)
+        / length(vec2(half_size.y * 2.0, half_size.x));
+    let base = p.y - half_size.y;
+    let side_width = max(fwidth(side), 1e-4);
+    let base_width = max(fwidth(base), 1e-4);
+    let triangle_coverage = saturate(0.5 - side / side_width) * saturate(0.5 - base / base_width);
+    let rectangular = draw_uinode(color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags);
+    return ui_output(select(rectangular, vec4(color.rgb, color.a * triangle_coverage), enabled(in.flags, TRIANGLE)));
 }
 
 fn ui_output(color: vec4<f32>) -> vec4<f32> {

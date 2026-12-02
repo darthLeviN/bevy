@@ -10,7 +10,7 @@ use bevy_ecs::{
     query::{With, Without},
     reflect::ReflectComponent,
     schedule::IntoScheduleConfigs,
-    system::{Query, Res},
+    system::{Commands, Query, Res},
     template::FromTemplate,
 };
 use bevy_math::{Affine2, Vec2};
@@ -80,6 +80,19 @@ pub struct Scrollbar {
     pub min_thumb_length: f32,
 }
 
+/// Opts a scrollbar into emitting [`ScrollbarPage`] instead of directly applying track presses.
+#[derive(Component, Default)]
+pub struct ScrollbarPageEvents;
+
+/// A page-sized scroll requested by a scrollbar track press.
+#[derive(EntityEvent, Copy, Clone, Debug)]
+pub struct ScrollbarPage {
+    /// The scrollable target.
+    pub entity: Entity,
+    /// The requested change in scroll position.
+    pub delta: Vec2,
+}
+
 /// This component indicates that the entity is a scrollbar thumb (the moving, draggable part of
 /// the scrollbar). This should be a child of the scrollbar entity.
 ///
@@ -140,7 +153,9 @@ pub struct ScrollbarDragState {
 
 fn scrollbar_on_pointer_down(
     mut press: On<PointerPress>,
+    mut commands: Commands,
     q_thumb: Query<&ChildOf, With<ScrollbarThumb>>,
+    page_events: Query<(), With<ScrollbarPageEvents>>,
     mut q_scrollbar: Query<(
         &Scrollbar,
         &ComputedNode,
@@ -183,15 +198,21 @@ fn scrollbar_on_pointer_down(
                 (*scroll_pos + if click_pos > *scroll_pos { step } else { -step }).clamp(0., range);
         }
 
+        let mut next = scroll_pos.0;
         match scrollbar.orientation {
             ControlOrientation::Horizontal => {
                 let click_pos = (normalized_pos.x + 0.5) * content_size.x;
-                adjust_scroll_pos(&mut scroll_pos.x, click_pos, visible_size.x, max_range.x);
+                adjust_scroll_pos(&mut next.x, click_pos, visible_size.x, max_range.x);
             }
             ControlOrientation::Vertical => {
                 let click_pos = (normalized_pos.y + 0.5) * content_size.y;
-                adjust_scroll_pos(&mut scroll_pos.y, click_pos, visible_size.y, max_range.y);
+                adjust_scroll_pos(&mut next.y, click_pos, visible_size.y, max_range.y);
             }
+        }
+        if page_events.contains(press.entity) {
+            commands.trigger(ScrollbarPage { entity: scrollbar.target, delta: next - scroll_pos.0 });
+        } else {
+            scroll_pos.0 = next;
         }
     }
 }

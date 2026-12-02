@@ -43,7 +43,7 @@ use bevy_ui::widget::{
 use bevy_ui::{
     BackgroundColor, BackgroundGradient, BorderColor, BorderGradient, BoxShadow, CalculatedClip,
     ComputedNode, ComputedStackIndex, ComputedUiTargetCamera, Display, Node, OuterColor, Outline,
-    ResolvedBorderRadius, UiGlobalTransform, UiSystems, VisualBox,
+    ResolvedBorderRadius, UiGlobalTransform, UiSystems, UiTriangle, VisualBox,
 };
 
 use bevy_app::prelude::*;
@@ -386,6 +386,7 @@ pub struct ExtractedUiNode {
 pub enum NodeType {
     Rect,
     Inverted,
+    Triangle(UiTriangle),
     Border(u32), // shader flags
 }
 
@@ -506,7 +507,7 @@ pub fn extract_uinode_changes(
                         Changed<Underline>,
                         Changed<Strikethrough>,
                     )>,
-                    Or<(Changed<StrikethroughColor>, Changed<UnderlineColor>)>,
+                    Or<(Changed<StrikethroughColor>, Changed<UnderlineColor>, Changed<UiTriangle>)>,
                 )>,
             ),
         >,
@@ -594,10 +595,12 @@ pub fn extract_uinode_changes(
         mut removed_strikethrough_color_query,
         mut removed_underline_color_query,
         mut removed_inline_image_query,
+        mut removed_triangle_query,
     ): (
         Extract<RemovedComponents<StrikethroughColor>>,
         Extract<RemovedComponents<UnderlineColor>>,
         Extract<RemovedComponents<InlineImage>>,
+        Extract<RemovedComponents<UiTriangle>>,
     ),
     #[cfg(feature = "bevy_ui_debug")] mut removed_debug_options_query: Extract<
         RemovedComponents<UiDebugOptions>,
@@ -640,6 +643,7 @@ pub fn extract_uinode_changes(
             .chain(removed_computed_ui_target_camera_query.read())
             .chain(removed_background_color_query.read())
             .chain(removed_outer_color_query.read())
+            .chain(removed_triangle_query.read())
             .chain(removed_image_node_query.read())
             .chain(removed_image_node_size_query.read())
             .chain(removed_border_color_query.read())
@@ -754,6 +758,7 @@ pub fn extract_uinode_background_colors(
             &ComputedUiTargetCamera,
             &BackgroundColor,
             Option<&OuterColor>,
+            Option<&UiTriangle>,
         )>,
     >,
     camera_map: Extract<UiCameraMap>,
@@ -771,6 +776,7 @@ pub fn extract_uinode_background_colors(
         camera,
         background_color,
         maybe_outer_color,
+        triangle,
     ) in extracted_uinodes
         .changed
         .iter()
@@ -816,7 +822,7 @@ pub fn extract_uinode_background_colors(
                         flip_y: false,
                         border: uinode.border(),
                         border_radius: uinode.border_radius(),
-                        node_type: NodeType::Rect,
+                        node_type: triangle.map_or(NodeType::Rect, |shape| NodeType::Triangle(*shape)),
                     },
                 },
             );
@@ -2142,6 +2148,8 @@ pub mod shader_flags {
     pub const BORDER_ALL: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
     pub const INVERT: u32 = 4096;
     pub const GLYPH_ALPHA_MASK: u32 = 8192;
+    pub const TRIANGLE: u32 = 16384;
+    pub const TRIANGLE_DOWN: u32 = 32768;
 }
 
 pub fn queue_uinodes(
@@ -2434,6 +2442,12 @@ pub fn prepare_uinodes(
                             }
                             NodeType::Inverted => {
                                 flags |= INVERT;
+                            }
+                            NodeType::Triangle(direction) => {
+                                flags |= shader_flags::TRIANGLE;
+                                if direction == UiTriangle::Down {
+                                    flags |= shader_flags::TRIANGLE_DOWN;
+                                }
                             }
                             _ => {}
                         }
