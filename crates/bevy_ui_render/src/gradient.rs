@@ -177,8 +177,8 @@ impl SpecializedRenderPipeline for GradientPipeline {
             vec![
                 // position
                 VertexFormat::Float32x3,
-                // uv
-                VertexFormat::Float32x2,
+                // One screen pixel along X and Y, in quad-local coordinates.
+                VertexFormat::Float32x4,
                 // flags
                 VertexFormat::Uint32,
                 // border radius x values (top left, top right, bottom right, bottom left)
@@ -912,7 +912,7 @@ pub fn queue_gradient(
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct UiGradientVertex {
     position: [f32; 3],
-    uv: [f32; 2],
+    pixel_steps: [f32; 4],
     flags: u32,
     radius: [[f32; 4]; 2],
     border: [f32; 4],
@@ -1092,17 +1092,24 @@ pub fn prepare_gradient(
                             convert_color_to_space(start_stop.0, gradient.color_space);
                         let end_color = convert_color_to_space(end_stop.0, gradient.color_space);
                         let mut stop_flags = flags;
-                        if (gradient.combined_border.is_some() || 0. < start_stop.1) && segment_count == 0 {
+                        // Padded border quads need paint on both sides of the gradient domain;
+                        // the shape coverage, not the first stop, clips the AA fringe.
+                        if segment_count == 0
+                            && (matches!(gradient.node_type, NodeType::Border(_))
+                                || gradient.combined_border.is_some()
+                                || 0. < start_stop.1)
+                        {
                             stop_flags |= shader_flags::FILL_START;
                         }
                         if stop_index == gradient.stops.len() - 2 {
                             stop_flags |= shader_flags::FILL_END;
                         }
 
-                        for &(position, (uv, point)) in &vertices {
+                        let pixel_steps = crate::local_pixel_steps(gradient.transform);
+                        for &(position, (_, point)) in &vertices {
                             ui_meta.vertices.push(UiGradientVertex {
                                 position: position.extend(0.).into(),
-                                uv: uv.into(),
+                                pixel_steps,
                                 flags: stop_flags,
                                 radius: gradient.border_radius.into(),
                                 border: [

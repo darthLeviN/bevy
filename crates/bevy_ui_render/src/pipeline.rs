@@ -78,6 +78,9 @@ impl SpecializedRenderPipeline for UiPipeline {
                 VertexFormat::Float32x2,
                 // position relative to the center
                 VertexFormat::Float32x2,
+                // One screen pixel along X and Y, in quad-local coordinates.
+                VertexFormat::Float32x4,
+
             ],
         );
         let mut shader_defs = Vec::new();

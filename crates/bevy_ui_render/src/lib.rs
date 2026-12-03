@@ -2060,6 +2060,8 @@ struct UiVertex {
     pub size: [f32; 2],
     /// Position relative to the center of the UI node.
     pub point: [f32; 2],
+    pub pixel_steps: [f32; 4],
+
 }
 
 #[derive(Resource)]
@@ -2086,15 +2088,21 @@ pub(crate) const QUAD_VERTEX_POSITIONS: [Vec2; 4] = [
     Vec2::new(-0.5, 0.5),
 ];
 
+
+fn local_pixel_steps(transform: Affine2) -> [f32; 4] {
+    let inverse = transform.matrix2.inverse();
+    if inverse.is_finite() { inverse.to_cols_array() } else { [0.0; 4] }
+}
+
 fn border_quad_size(size: Vec2, transform: Affine2, anti_alias: bool) -> Vec2 {
     if !anti_alias || !size.cmpgt(Vec2::ZERO).all() || transform.matrix2.determinant() == 0.0 {
         return size;
     }
 
-    // The UI view uses physical pixels. Map the half-pixel coverage box back
-    // into node space so rotated and non-uniformly scaled edges do not clip it.
+    // Leave room for the angle-dependent coverage footprint in ui.wesl,
+    // including on rotated and non-uniformly scaled nodes.
     let inverse = transform.matrix2.inverse();
-    let padding = inverse.x_axis.abs() + inverse.y_axis.abs();
+    let padding = 1.5 * (inverse.x_axis.abs() + inverse.y_axis.abs());
     if padding.is_finite() {
         size + padding
     } else {
@@ -2105,6 +2113,7 @@ fn border_quad_size(size: Vec2, transform: Affine2, anti_alias: bool) -> Vec2 {
 #[cfg(test)]
 mod ui_geometry_tests {
     use super::*;
+
 
     #[test]
     fn screen_aligned_glyph_uses_translation_without_reapplying_rotation() {
@@ -2124,6 +2133,20 @@ mod ui_geometry_tests {
     }
 
     #[test]
+    fn local_pixel_steps_map_to_exact_adjacent_screen_centers() {
+        let transform = Affine2::from_scale_angle_translation(
+            Vec2::new(1.3, 0.8), 25.0_f32.to_radians(), Vec2::new(4.25, 7.5),
+        );
+        let local = Vec2::new(5.0, 3.5);
+        let center = transform.transform_point2(local);
+        let [xx, xy, yx, yy] = local_pixel_steps(transform);
+        for (step, screen_axis) in [(Vec2::new(xx, xy), Vec2::X), (Vec2::new(yx, yy), Vec2::Y)] {
+            assert!(transform.transform_point2(local + step).abs_diff_eq(center + screen_axis, 1e-5));
+            assert!(transform.transform_point2(local - step).abs_diff_eq(center - screen_axis, 1e-5));
+        }
+    }
+
+    #[test]
     fn border_quad_contains_half_pixel_fringe_under_rotation_and_scale() {
         let size = Vec2::new(60.0, 24.0);
         let transform = Affine2::from_scale_angle_translation(
@@ -2135,12 +2158,12 @@ mod ui_geometry_tests {
         for corner in QUAD_VERTEX_POSITIONS {
             for pixel_offset in QUAD_VERTEX_POSITIONS {
                 let corner_with_fringe = corner * size
-                    + transform.matrix2.inverse() * pixel_offset;
+                    + transform.matrix2.inverse() * (pixel_offset * 1.35);
                 assert!(corner_with_fringe.abs().cmple(half_outer + Vec2::splat(1e-5)).all());
             }
         }
         assert_eq!(border_quad_size(size, transform, false), size);
-        assert_eq!(border_quad_size(size, Affine2::IDENTITY, true), size + Vec2::ONE);
+        assert_eq!(border_quad_size(size, Affine2::IDENTITY, true), size + Vec2::splat(1.5));
         assert_eq!(border_quad_size(Vec2::ZERO, transform, true), Vec2::ZERO);
     }
 }
@@ -2491,6 +2514,8 @@ pub fn prepare_uinodes(
                             continue;
                         }
 
+
+                        let pixel_steps = local_pixel_steps(transform);
                         for &(position, (uv, point)) in &vertices {
                             ui_meta.vertices.push(UiVertex {
                                 position: position.extend(0.).into(),
@@ -2506,6 +2531,8 @@ pub fn prepare_uinodes(
                                 ],
                                 size: rect_size.into(),
                                 point: point.into(),
+                                pixel_steps,
+
                             });
                         }
 
@@ -2581,6 +2608,8 @@ pub fn prepare_uinodes(
                                     border: [0.0; 4],
                                     size: rect_size.into(),
                                     point: [0.0; 2],
+                                    pixel_steps: [0.0; 4],
+
                                 });
                             }
 

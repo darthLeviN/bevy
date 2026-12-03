@@ -35,6 +35,8 @@ struct VertexOutput {
 
     /// Position relative to the center of the rectangle.
     @location(7) point: vec2<f32>,
+    @location(8) @interpolate(flat) pixel_steps: vec4<f32>,
+
     @builtin(position) position: vec4<f32>,
 };
 
@@ -53,6 +55,8 @@ fn vertex(
     @location(6) border: vec4<f32>,
     @location(7) size: vec2<f32>,
     @location(8) point: vec2<f32>,
+    @location(9) pixel_steps: vec4<f32>,
+
 ) -> VertexOutput {
     var out: VertexOutput;
     out.uv = vertex_uv;
@@ -64,6 +68,8 @@ fn vertex(
     out.size = size;
     out.border = border;
     out.point = point;
+    out.pixel_steps = pixel_steps;
+
 
     return out;
 }
@@ -105,45 +111,67 @@ fn select_corner_radius(
 ///  - `size`            -> The maximum width and height of the box.
 ///  - `corner_radii_x`   -> The horizontal semi-axis of each rounded corner. Ordered counter clockwise starting top left.
 ///  - `corner_radii_y`   -> The vertical semi-axis of each rounded corner. Ordered counter clockwise starting top left.
-fn sd_rounded_box(
+struct RoundedBoxSample {
+    distance: f32,
+    normal: vec2<f32>,
+};
+
+fn sample_rounded_box(
     point: vec2<f32>,
     size: vec2<f32>,
     corner_radii_x: vec4<f32>,
     corner_radii_y: vec4<f32>,
-) -> f32 {
+) -> RoundedBoxSample {
     let radius = select_corner_radius(point, corner_radii_x, corner_radii_y);
     // Vector from the corner closest to the point, to the point.
     let corner_to_point = abs(point) - 0.5 * size;
     let straight_distance = max(corner_to_point.x, corner_to_point.y);
+    let quadrant = select(vec2(-1.0), vec2(1.0), point >= vec2(0.0));
+    let straight_normal = quadrant * select(vec2(0.0, 1.0), vec2(1.0, 0.0), corner_to_point.x >= corner_to_point.y);
+    let straight = RoundedBoxSample(straight_distance, straight_normal);
     if min(radius.x, radius.y) <= 0.0 {
-        return straight_distance;
+        return straight;
     }
     // Vector from the center of the corner ellipse to the point.
     let q = corner_to_point + radius;
     if q.x <= 0.0 || q.y <= 0.0 {
-        return straight_distance;
+        return straight;
     }
 
     let scaled = q / radius;
     let k = length(scaled);
-    // Use the gradient of length(q / radius), not its square. The resulting
-    // distance is exact for circles and does not diverge near the corner center.
-    let corner_distance = (k - 1.0) * (k / length(scaled / radius));
-    // The rounded box is contained in the straight box. Enforce that lower
-    // bound so the inside distance meets the straight segments continuously.
-    return max(straight_distance, corner_distance);
+    let g = scaled / radius;
+    let h = length(g);
+    // Distance is exact for circles; for ellipses this is the existing approximation.
+    let corner_distance = (k - 1.0) * (k / h);
+    if corner_distance <= straight_distance {
+        return straight;
+    }
+    let gradient = ((2.0 * k - 1.0) / k) * g
+        - ((k - 1.0) * k / (h * h)) * (g / (radius * radius));
+    return RoundedBoxSample(corner_distance, quadrant * normalize(gradient));
 }
 
-fn sd_inset_rounded_box(
-    point: vec2<f32>,
+fn sd_rounded_box(point: vec2<f32>, size: vec2<f32>,
+                  radius_x: vec4<f32>, radius_y: vec4<f32>) -> f32 {
+    return sample_rounded_box(point, size, radius_x, radius_y).distance;
+}
+
+struct RoundedBoxGeometry {
+    size: vec2<f32>,
+    center: vec2<f32>,
+    radius_x: vec4<f32>,
+    radius_y: vec4<f32>,
+};
+
+fn inset_rounded_box(
     size: vec2<f32>,
     radius_x: vec4<f32>,
     radius_y: vec4<f32>,
     inset: vec4<f32>,
-) -> f32 {
+) -> RoundedBoxGeometry {
     let inner_size = size - inset.xy - inset.zw;
-    let inner_center = inset.xy + 0.5 * inner_size - 0.5 * size;
-    let inner_point = point - inner_center;
+    let inner_center = 0.5 * (inset.xy - inset.zw);
 
     var rx = radius_x;
     var ry = radius_y;
@@ -172,7 +200,13 @@ fn sd_inset_rounded_box(
     rx = select(rx, vec4(0.0), is_zero_radius);
     ry = select(ry, vec4(0.0), is_zero_radius);
 
-    return sd_rounded_box(inner_point, inner_size, rx, ry);
+    return RoundedBoxGeometry(inner_size, inner_center, rx, ry);
+}
+
+fn sd_inset_rounded_box(point: vec2<f32>, size: vec2<f32>, radius_x: vec4<f32>,
+                        radius_y: vec4<f32>, inset: vec4<f32>) -> f32 {
+    let inner = inset_rounded_box(size, radius_x, radius_y, inset);
+    return sd_rounded_box(point - inner.center, inner.size, inner.radius_x, inner.radius_y);
 }
 
 fn nearest_border_active(point_vs_mid: vec2<f32>, size: vec2<f32>, width: vec4<f32>, flags: u32) -> bool {
@@ -200,96 +234,136 @@ fn nearest_border_active(point_vs_mid: vec2<f32>, size: vec2<f32>, width: vec4<f
 }
 
 
-/// Coverage of the pixel square by the local tangent of the SDF edge.
-fn antialias_fill(distance: f32) -> f32 {
-    let dx = abs(dpdx(distance));
-    let dy = abs(dpdy(distance));
-    let major = max(max(dx, dy), 1e-4);
-    let minor = min(dx, dy);
-    let t = max(0.5 * (major + minor) - abs(distance), 0.0);
-    let tail = t * t / (2.0 * major * max(minor, 1e-4));
-    let middle = (t - 0.5 * minor) / major;
-    let outside = saturate(select(middle, tail, t < minor));
-    return select(outside, 1.0 - outside, distance < 0.0);
+fn sampled_coverage(point: vec2<f32>, size: vec2<f32>, radius_x: vec4<f32>,
+                radius_y: vec4<f32>, border: vec4<f32>, flags: u32,
+                pixel_steps: vec4<f32>) -> vec2<f32> {
+    let inner = inset_rounded_box(size, radius_x, radius_y, border);
+    if enabled(flags, BORDER_ANY) {
+        let outer = RoundedBoxGeometry(size, vec2(0.0), radius_x, radius_y);
+        return border_and_fill_coverage(point, outer, inner, pixel_steps);
+    }
+    let inverted = enabled(flags, INVERT);
+    return vec2(max(box_hit(point, inner, inverted), box_samples(point, inner, pixel_steps, inverted)));
 }
 
-fn rounded_box_hits(point: vec2<f32>, pixel_x: vec2<f32>, pixel_y: vec2<f32>,
-                    size: vec2<f32>, radius_x: vec4<f32>, radius_y: vec4<f32>,
-                    border: vec4<f32>) -> vec2<f32> {
-    let has_hole = all(size > border.xy + border.zw);
-    var outer_hits = 0.0;
-    for (var y = 0u; y < 4u; y++) {
-        for (var x = 0u; x < 4u; x++) {
-            let offset = (vec2<f32>(f32(x), f32(y)) + 0.5) * 0.25 - 0.5;
-            let p = point + offset.x * pixel_x + offset.y * pixel_y;
-            if sd_rounded_box(p, size, radius_x, radius_y) < 0.0 {
-                outer_hits += 1.0;
-            }
-        }
-    }
-    let outer = outer_hits / 16.0;
-    if !has_hole || outer == 0.0 {
-        return vec2<f32>(outer, 0.0);
-    }
-
-    // Only the opening side of the inner edge fades. Leave the outer curve
-    // on its original subpixel coverage so this can't square off the corners.
-    let depth = -sd_inset_rounded_box(point, size, radius_x, radius_y, border);
-    if depth <= 0.0 {
-        return vec2<f32>(outer, 0.0);
-    }
-    let dx = sd_inset_rounded_box(point + 0.5 * pixel_x, size, radius_x, radius_y, border)
-           - sd_inset_rounded_box(point - 0.5 * pixel_x, size, radius_x, radius_y, border);
-    let dy = sd_inset_rounded_box(point + 0.5 * pixel_y, size, radius_x, radius_y, border)
-           - sd_inset_rounded_box(point - 0.5 * pixel_y, size, radius_x, radius_y, border);
-    // Keep a fractional-pixel transition at curved edges without restoring
-    // the half-opacity spill into the first pixel of an aligned opening.
-    let width = max(0.8 * length(vec2<f32>(dx, dy)), 1e-4);
-    return vec2<f32>(outer, outer * smoothstep(0.0, width, depth));
-}
-
-fn draw_uinode(
-    color: vec4<f32>,
+fn ui_node_coverages(
     point: vec2<f32>,
     size: vec2<f32>,
     radius_x: vec4<f32>,
     radius_y: vec4<f32>,
     border: vec4<f32>,
     flags: u32,
-) -> vec4<f32> {
-    let inner = sd_inset_rounded_box(point, size, radius_x, radius_y, border);
-    let is_border = enabled(flags, BORDER_ANY);
-    var outer = inner * select(1.0, -1.0, enabled(flags, INVERT));
-    var mask = 1.0;
-    if is_border {
-        outer = sd_rounded_box(point, size, radius_x, radius_y);
-        mask = select(0.0, 1.0, nearest_border_active(point, size, border, flags));
+    pixel_steps: vec4<f32>,
+) -> vec2<f32> {
+    @if(ANTI_ALIAS)
+    return sampled_coverage(point, size, radius_x, radius_y, border, flags, pixel_steps);
+    @else {
+        let inner = sd_inset_rounded_box(point, size, radius_x, radius_y, border);
+        let is_border = enabled(flags, BORDER_ANY);
+        let outer = select(inner * select(1.0, -1.0, enabled(flags, INVERT)),
+                           sd_rounded_box(point, size, radius_x, radius_y), is_border);
+        let coverage = 1.0 - step(0.0, select(outer, max(outer, -inner), is_border));
+        return vec2(1.0 - step(0.0, outer), coverage);
     }
+}
 
-    // Derivatives must be evaluated before branching on the node shape.
-    @if(ANTI_ALIAS)
-    let axis_width = max(fwidth(point), vec2<f32>(1e-4));
-    @if(ANTI_ALIAS)
-    // Differentiate each straight edge before taking the intersection. At a
-    // square corner fwidth(max(dx, dy)) can count both one-pixel gradients.
-    let square_edges = saturate(vec2<f32>(0.5) - (abs(point) - 0.5 * size) / axis_width);
-    @if(ANTI_ALIAS)
-    let square_fill = !is_border && !enabled(flags, INVERT) && all(border == vec4<f32>(0.0))
-        && all(min(radius_x, radius_y) == vec4<f32>(0.0));
-    @if(ANTI_ALIAS)
-    let pixel_x = dpdx(point);
-    @if(ANTI_ALIAS)
-    let pixel_y = dpdy(point);
-    @if(ANTI_ALIAS)
-    var coverage = select(antialias_fill(outer), square_edges.x * square_edges.y, square_fill);
-    @if(ANTI_ALIAS)
-    if is_border {
-        let hits = rounded_box_hits(point, pixel_x, pixel_y, size, radius_x, radius_y, border);
-        coverage = hits.x - hits.y;
+fn box_hit(point: vec2<f32>, shape: RoundedBoxGeometry, inverted: bool) -> f32 {
+    if any(shape.size <= vec2(0.0)) { return select(0.0, 1.0, inverted); }
+    let p = point - shape.center;
+    let radius = select_corner_radius(p, shape.radius_x, shape.radius_y);
+    let edge = abs(p) - 0.5 * shape.size;
+    let corner = edge + radius;
+    var test = max(edge.x, edge.y);
+    if all(radius > vec2(0.0)) && all(corner > vec2(0.0)) {
+        let ellipse = corner / radius;
+        test = dot(ellipse, ellipse) - 1.0;
     }
-    @else
-    let coverage = 1.0 - step(0.0, select(outer, max(outer, -inner), is_border));
-    return vec4(color.rgb, saturate(color.a * coverage * mask));
+    return 1.0 - step(0.0, select(test, -test, inverted));
+}
+
+fn arc_inset(depth: f32, rx: f32, ry: f32) -> f32 {
+    if depth >= ry || ry <= 0.0 { return 0.0; }
+    let t = depth / ry;
+    return rx * (1.0 - sqrt(max(0.0, t * (2.0 - t))));
+}
+
+fn slice_edge(bounds: vec2<f32>, a: vec2<f32>, b: vec2<f32>, y: f32) -> vec2<f32> {
+    if y >= min(a.y, b.y) && y < max(a.y, b.y) {
+        let x = mix(a.x, b.x, (y - a.y) / (b.y - a.y));
+        return vec2(min(bounds.x, x), max(bounds.y, x));
+    }
+    return bounds;
+}
+
+// Integrate the overlap of pixel and rounded-box chords in local space.
+// Pixel basis vectors come from the inverse quad transform, not neighboring fragments.
+fn box_samples(point: vec2<f32>, shape: RoundedBoxGeometry, pixel_steps: vec4<f32>, inverted: bool) -> f32 {
+    let center = box_hit(point, shape, inverted);
+    @if(ANTI_ALIAS) {
+        let p = point - shape.center;
+        let half_size = 0.5 * shape.size;
+        let edge = abs(p) - half_size;
+        let radius = select_corner_radius(p, shape.radius_x, shape.radius_y);
+        let corner = edge + radius;
+        var direction = select(vec2(0.0, 1.0), vec2(1.0, 0.0), edge.x >= edge.y);
+        if all(radius > vec2(0.0)) && all(corner > vec2(0.0)) {
+            direction = corner / (radius * radius);
+        }
+        direction *= select(vec2(-1.0), vec2(1.0), p >= vec2(0.0));
+        let axes = abs(vec2(dot(direction, pixel_steps.xy), dot(direction, pixel_steps.zw)));
+        let tilt = saturate(sqrt(2.0) * min(axes.x, axes.y) / max(length(axes), 1e-20));
+        let half_spread_px = 0.5 + 0.175 * tilt;
+        let a = -half_spread_px * (pixel_steps.xy + pixel_steps.zw);
+        let b = half_spread_px * (pixel_steps.xy - pixel_steps.zw);
+        let extent = max(abs(a), abs(b));
+        if any(half_size <= vec2(0.0)) || any(abs(p) - extent >= half_size) {
+            return select(0.0, 1.0, inverted);
+        }
+
+        if box_hit(point+a, shape, false) * box_hit(point+b, shape, false) *
+            box_hit(point-a, shape, false) * box_hit(point-b, shape, false) > 0.0 {
+            return select(1.0, 0.0, inverted);
+        }
+        var area = 0.0;
+        var pixel_area = 0.0;
+        for (var i = 0; i < 16; i++) {
+            let y = extent.y * ((f32(i) + 0.5) / 8.0 - 1.0);
+            var span = slice_edge(vec2(extent.x, -extent.x), a, b, y);
+            span = slice_edge(span, b, -a, y);
+            span = slice_edge(span, -a, -b, y);
+            span = slice_edge(span, -b, a, y);
+            pixel_area += max(0.0, span.y - span.x);
+            let local_y = p.y + y;
+            let depth = half_size.y - abs(local_y);
+            if depth >= 0.0 {
+                let rx = select(shape.radius_x.xy, shape.radius_x.wz, local_y > 0.0);
+                let ry = select(shape.radius_y.xy, shape.radius_y.wz, local_y > 0.0);
+                let left = -half_size.x + arc_inset(depth, rx.x, ry.x) - p.x;
+                let right = half_size.x - arc_inset(depth, rx.y, ry.y) - p.x;
+                area += max(0.0, min(right, span.y) - max(left, span.x));
+            }
+        }
+        if pixel_area <= 0.0 { return center; }
+        let fraction = saturate(area / pixel_area);
+        return select(fraction, 1.0 - fraction, inverted);
+    }
+    @else {
+        return center;
+    }
+}
+
+fn border_and_fill_coverage(point: vec2<f32>, outer_box: RoundedBoxGeometry,
+                            inner_box: RoundedBoxGeometry, pixel_steps: vec4<f32>) -> vec2<f32> {
+    let outer = box_samples(point, outer_box, pixel_steps, false);
+    let outside_inner = box_samples(point, inner_box, pixel_steps, true);
+    return vec2(outer, max(outer + outside_inner - 1.0, 0.0));
+}
+
+fn draw_uinode(color: vec4<f32>, point: vec2<f32>, size: vec2<f32>, radius_x: vec4<f32>,
+               radius_y: vec4<f32>, border: vec4<f32>, flags: u32, pixel_steps: vec4<f32>) -> vec4<f32> {
+    let coverage = ui_node_coverages(point, size, radius_x, radius_y, border, flags, pixel_steps).y;
+    let masked = enabled(flags, BORDER_ANY) && !nearest_border_active(point, size, border, flags);
+    return vec4(color.rgb, select(saturate(color.a * coverage), 0.0, masked));
 }
 
 @fragment
@@ -300,17 +374,20 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // This allows us to draw both textured and untextured shapes together in the same batch.
     let color = select(in.color, in.color * texture_color, enabled(in.flags, TEXTURED));
 
-    // Compute derivatives before branching on the per-node shape flag.
+    if !enabled(in.flags, TRIANGLE) {
+        return ui_output(draw_uinode(color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags, in.pixel_steps));
+    }
     let p = vec2(in.point.x, select(in.point.y, -in.point.y, enabled(in.flags, TRIANGLE_DOWN)));
     let half_size = max(in.size * 0.5 - vec2<f32>(1.0), vec2<f32>(0.001));
     let side = (abs(p.x) * half_size.y * 2.0 - (p.y + half_size.y) * half_size.x)
         / length(vec2(half_size.y * 2.0, half_size.x));
     let base = p.y - half_size.y;
-    let side_width = max(fwidth(side), 1e-4);
-    let base_width = max(fwidth(base), 1e-4);
+    let side_normal = normalize(vec2(select(-1.0, 1.0, p.x >= 0.0) * half_size.y * 2.0,
+        select(-half_size.x, half_size.x, enabled(in.flags, TRIANGLE_DOWN))));
+    let side_width = max(abs(dot(side_normal, in.pixel_steps.xy)) + abs(dot(side_normal, in.pixel_steps.zw)), 1e-4);
+    let base_width = max(abs(in.pixel_steps.y) + abs(in.pixel_steps.w), 1e-4);
     let triangle_coverage = saturate(0.5 - side / side_width) * saturate(0.5 - base / base_width);
-    let rectangular = draw_uinode(color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags);
-    return ui_output(select(rectangular, vec4(color.rgb, color.a * triangle_coverage), enabled(in.flags, TRIANGLE)));
+    return ui_output(vec4(color.rgb, color.a * triangle_coverage));
 }
 
 fn ui_output(color: vec4<f32>) -> vec4<f32> {
