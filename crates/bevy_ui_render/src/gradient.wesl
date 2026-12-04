@@ -322,22 +322,22 @@ fn interpolate_gradient(
         return vec4(0.);
     }
 
-    var t = (distance - start_distance) / (end_distance - start_distance);
-
-    if t < 0.0 {
+    if distance < start_distance {
         if enabled(flags, FILL_START) {
             return convert_to_linear_rgba(start_color);
         }
         return vec4(0.0);
     }
 
-    if 1. < t {
+    // The next segment owns a shared stop, so translucent paint is drawn once.
+    if distance >= end_distance {
         if enabled(flags, FILL_END) {
             return convert_to_linear_rgba(end_color);
         }
         return vec4(0.0);
     }
 
+    var t = (distance - start_distance) / (end_distance - start_distance);
     if t < hint {
         t = 0.5 * t / hint;
     } else {
