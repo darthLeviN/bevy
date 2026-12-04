@@ -298,7 +298,16 @@ fn slice_edge(bounds: vec2<f32>, a: vec2<f32>, b: vec2<f32>, y: f32) -> vec2<f32
 // Integrate the overlap of pixel and rounded-box chords in local space.
 // Pixel basis vectors come from the inverse quad transform, not neighboring fragments.
 fn box_samples(point: vec2<f32>, shape: RoundedBoxGeometry, pixel_steps: vec4<f32>, inverted: bool) -> f32 {
-    let center = box_hit(point, shape, inverted);
+    return box_samples_clipped(point, shape, pixel_steps, inverted, vec4(-1e30, -1e30, 1e30, 1e30));
+}
+
+// Bounds clip non-repeating background images without clipping the border paint.
+fn box_samples_clipped(point: vec2<f32>, shape: RoundedBoxGeometry, pixel_steps: vec4<f32>,
+                       inverted: bool, bounds: vec4<f32>) -> f32 {
+    let clip_min = bounds.xy - point;
+    let clip_max = bounds.zw - point;
+    let center_in_clip = all(clip_min <= vec2(0.0)) && all(clip_max > vec2(0.0));
+    let center = select(select(0.0, 1.0, inverted), box_hit(point, shape, inverted), center_in_clip);
     @if(ANTI_ALIAS) {
         let p = point - shape.center;
         let half_size = 0.5 * shape.size;
@@ -316,11 +325,13 @@ fn box_samples(point: vec2<f32>, shape: RoundedBoxGeometry, pixel_steps: vec4<f3
         let a = -half_spread_px * (pixel_steps.xy + pixel_steps.zw);
         let b = half_spread_px * (pixel_steps.xy - pixel_steps.zw);
         let extent = max(abs(a), abs(b));
-        if any(half_size <= vec2(0.0)) || any(abs(p) - extent >= half_size) {
+        if any(half_size <= vec2(0.0)) || any(abs(p) - extent >= half_size)
+            || any(clip_min >= extent) || any(clip_max <= -extent) || any(clip_max <= clip_min) {
             return select(0.0, 1.0, inverted);
         }
 
-        if box_hit(point+a, shape, false) * box_hit(point+b, shape, false) *
+        if all(clip_min <= -extent) && all(clip_max >= extent)
+            && box_hit(point+a, shape, false) * box_hit(point+b, shape, false) *
             box_hit(point-a, shape, false) * box_hit(point-b, shape, false) > 0.0 {
             return select(1.0, 0.0, inverted);
         }
@@ -335,12 +346,12 @@ fn box_samples(point: vec2<f32>, shape: RoundedBoxGeometry, pixel_steps: vec4<f3
             pixel_area += max(0.0, span.y - span.x);
             let local_y = p.y + y;
             let depth = half_size.y - abs(local_y);
-            if depth >= 0.0 {
+            if depth >= 0.0 && y >= clip_min.y && y < clip_max.y {
                 let rx = select(shape.radius_x.xy, shape.radius_x.wz, local_y > 0.0);
                 let ry = select(shape.radius_y.xy, shape.radius_y.wz, local_y > 0.0);
                 let left = -half_size.x + arc_inset(depth, rx.x, ry.x) - p.x;
                 let right = half_size.x - arc_inset(depth, rx.y, ry.y) - p.x;
-                area += max(0.0, min(right, span.y) - max(left, span.x));
+                area += max(0.0, min(min(right, span.y), clip_max.x) - max(max(left, span.x), clip_min.x));
             }
         }
         if pixel_area <= 0.0 { return center; }

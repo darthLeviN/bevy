@@ -1,5 +1,5 @@
 import bevy_render::view::View;
-import package::ui::{RoundedBoxGeometry, border_and_fill_coverage, draw_uinode, inset_rounded_box, ui_output};
+import package::ui::{RoundedBoxGeometry, border_and_fill_coverage, box_samples_clipped, draw_uinode, inset_rounded_box, ui_output};
 
 import bevy_render::color_operations::{
     mix_oklch,
@@ -34,6 +34,10 @@ const BORDER_TOP: u32 = 512u;
 const BORDER_RIGHT: u32 = 1024u;
 const BORDER_BOTTOM: u32 = 2048u;
 const BORDER_ANY: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
+// Background image flags from gradient.rs.
+const BACKGROUND_IMAGE: u32 = 65536u;
+const REPEAT_X: u32 = 131072u;
+const REPEAT_Y: u32 = 262144u;
 
 
 fn enabled(flags: u32, mask: u32) -> bool {
@@ -48,7 +52,8 @@ struct GradientVertexOutput {
     @location(2) @interpolate(flat) flags: u32,
     @location(3) @interpolate(flat) radius_x: vec4<f32>,
     @location(4) @interpolate(flat) radius_y: vec4<f32>,
-    @location(5) @interpolate(flat) border: vec4<f32>,
+    @if(!COMBINED_BORDER_PIPELINE) @location(5) @interpolate(flat) border: vec4<f32>,
+    @if(COMBINED_BORDER_PIPELINE) @location(5) @interpolate(flat) inner_box: vec4<f32>,
 
     /// Position relative to the center of the rectangle.
     @location(6) point: vec2<f32>,
@@ -57,9 +62,10 @@ struct GradientVertexOutput {
     @location(9) @interpolate(flat) end_color: vec4<f32>,
     @location(10) @interpolate(flat) stop_data: vec3<f32>,
     @location(11) @interpolate(flat) border_color: vec4<f32>,
-    @if(COMBINED_BORDER_PIPELINE) @location(12) @interpolate(flat) inner_box: vec4<f32>,
-    @if(COMBINED_BORDER_PIPELINE) @location(13) @interpolate(flat) inner_radius_x: vec4<f32>,
-    @if(COMBINED_BORDER_PIPELINE) @location(14) @interpolate(flat) inner_radius_y: vec4<f32>,
+    @location(12) @interpolate(flat) tile: vec4<f32>,
+    @location(13) @interpolate(flat) clip_inset: vec4<f32>,
+    @if(COMBINED_BORDER_PIPELINE) @location(14) @interpolate(flat) inner_radius_x: vec4<f32>,
+    @if(COMBINED_BORDER_PIPELINE) @location(15) @interpolate(flat) inner_radius_y: vec4<f32>,
     @builtin(position) position: vec4<f32>,
 };
 
@@ -77,14 +83,13 @@ fn vertex(
     @location(5) border: vec4<f32>,
     @location(6) size: vec2<f32>,
     @location(7) point: vec2<f32>,
-    @location(8) @interpolate(flat) g_start: vec2<f32>,
-    @location(9) @interpolate(flat) dir: vec2<f32>,
-    @location(10) @interpolate(flat) start_color: vec4<f32>,
-    @location(11) @interpolate(flat) start_len: f32,
-    @location(12) @interpolate(flat) end_len: f32,
-    @location(13) @interpolate(flat) end_color: vec4<f32>,
-    @location(14) @interpolate(flat) hint: f32,
-    @location(15) border_color: vec4<f32>
+    @location(8) gradient_axes: vec4<f32>,
+    @location(9) start_color: vec4<f32>,
+    @location(10) end_color: vec4<f32>,
+    @location(11) stop_data: vec3<f32>,
+    @location(12) border_color: vec4<f32>,
+    @location(13) tile: vec4<f32>,
+    @location(14) clip_inset: vec4<f32>,
 ) -> GradientVertexOutput {
     var out: GradientVertexOutput;
     out.position = view.clip_from_world * vec4(vertex_position, 1.0);
@@ -93,13 +98,17 @@ fn vertex(
     out.flags = flags;
     out.radius_x = radius_x;
     out.radius_y = radius_y;
-    out.border = border;
     out.point = point;
-    out.gradient_axes = vec4(g_start, dir);
+    out.gradient_axes = gradient_axes;
     out.start_color = start_color;
     out.end_color = end_color;
-    out.stop_data = vec3(start_len, end_len, hint);
+    out.stop_data = stop_data;
     out.border_color = border_color;
+    out.tile = tile;
+    out.clip_inset = clip_inset;
+    @if(!COMBINED_BORDER_PIPELINE) {
+        out.border = border;
+    }
     @if(COMBINED_BORDER_PIPELINE) {
         let inner = inset_rounded_box(size, radius_x, radius_y, border);
         out.inner_box = vec4(inner.size, inner.center);
@@ -116,13 +125,34 @@ fn fragment(in: GradientVertexOutput) -> @location(0) vec4<f32> {
     let dir = in.gradient_axes.zw;
     let start_len = in.stop_data.x;
     let end_len = in.stop_data.y;
+    var gradient_point = in.point;
+    var tile_bounds = vec4(-1e30, -1e30, 1e30, 1e30);
+    var clips_tile = false;
+    if enabled(in.flags, BACKGROUND_IMAGE) {
+        let origin = in.tile.xy;
+        let size = in.tile.zw;
+        let repeats = vec2(enabled(in.flags, REPEAT_X), enabled(in.flags, REPEAT_Y));
+        clips_tile = !all(repeats);
+        if all(size > vec2(0.0)) {
+            let local = in.point - origin;
+            let wrapped = local - size * floor(local / size);
+            gradient_point = select(clamp(local, vec2(0.0), size), wrapped, repeats) - 0.5 * size;
+            tile_bounds = vec4(select(origin, vec2(-1e30), repeats),
+                               select(origin + size, vec2(1e30), repeats));
+        } else {
+            clips_tile = true;
+            tile_bounds = vec4(0.0);
+            gradient_point = vec2(0.0);
+        }
+    }
+
     var g_distance: f32;
     if enabled(in.flags, RADIAL) {
-        g_distance = radial_distance(in.point, g_start, dir.x);
+        g_distance = radial_distance(gradient_point, g_start, dir.x);
     } else if enabled(in.flags, CONIC) {
-        g_distance = conic_distance(dir.x, in.point, g_start);
+        g_distance = conic_distance(dir.x, gradient_point, g_start);
     } else {
-        g_distance = linear_distance(in.point, g_start, dir);
+        g_distance = linear_distance(gradient_point, g_start, dir);
     }
 
     let gradient_color = interpolate_gradient(
@@ -147,15 +177,39 @@ fn fragment(in: GradientVertexOutput) -> @location(0) vec4<f32> {
         if start_len == end_len {
             fill = select(convert_to_linear_rgba(in.start_color), convert_to_linear_rgba(in.end_color), g_distance >= end_len);
         }
-        // Blend in the same output space as the existing straight-alpha pipeline.
+        let clips_background = any(in.clip_inset > vec4(0.0));
+        var fill_coverage = outer;
+        var fill_under_border = stroke;
+        if clips_background || clips_tile {
+            let fill_box = inset_rounded_box(in.size, in.radius_x, in.radius_y, in.clip_inset);
+            fill_coverage = box_samples_clipped(in.point, fill_box, in.pixel_steps, false, tile_bounds);
+            if clips_background {
+                // Padding- and content-box backgrounds do not underpaint the border.
+                fill_coverage = min(fill_coverage, outer - stroke);
+                fill_under_border = 0.0;
+            } else {
+                let inner_fill = box_samples_clipped(in.point, inner_box, in.pixel_steps, false, tile_bounds);
+                fill_under_border = clamp(fill_coverage - inner_fill, 0.0, stroke);
+            }
+        }
+
+        // Compose the clipped fill and the border once, in the target blend space.
         let background = ui_output(fill);
         let border = ui_output(in.border_color);
-        let border_weight = select(0.0, stroke / max(outer, 1e-6), outer > 0.0);
-        let rgb = mix(background.rgb, border.rgb, border.a * border_weight);
-        return vec4(rgb, select(0.0, outer, owns));
+        let border_alpha = border.a * stroke;
+        let fill_alpha = background.a * (fill_coverage - border.a * fill_under_border);
+        let alpha = border_alpha + fill_alpha;
+        let rgb = (border.rgb * border_alpha + background.rgb * fill_alpha) / max(alpha, 1e-6);
+        return vec4(rgb, select(0.0, alpha, owns));
     }
-    @if(!COMBINED_BORDER_PIPELINE)
-    return ui_output(draw_uinode(gradient_color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags, in.pixel_steps));
+    @if(!COMBINED_BORDER_PIPELINE) {
+        if clips_tile {
+            let fill_box = inset_rounded_box(in.size, in.radius_x, in.radius_y, in.clip_inset);
+            let coverage = box_samples_clipped(in.point, fill_box, in.pixel_steps, false, tile_bounds);
+            return ui_output(vec4(gradient_color.rgb, gradient_color.a * coverage));
+        }
+        return ui_output(draw_uinode(gradient_color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags, in.pixel_steps));
+    }
 }
 
 fn rem_euclid(a: f32, b: f32) -> f32 {

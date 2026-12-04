@@ -41,7 +41,8 @@ use bevy_ui::widget::{
     ViewportNode,
 };
 use bevy_ui::{
-    BackgroundColor, BackgroundGradient, BorderColor, BorderGradient, BoxShadow, CalculatedClip,
+    BackgroundColor, BackgroundGradient, BackgroundPaint, BorderColor, BorderGradient, BoxShadow,
+    CalculatedClip,
     ComputedNode, ComputedStackIndex, ComputedUiTargetCamera, Display, Node, OuterColor, Outline,
     ResolvedBorderRadius, UiGlobalTransform, UiSystems, UiTriangle, VisualBox,
 };
@@ -487,6 +488,7 @@ pub fn extract_uinode_changes(
                         Changed<CalculatedClip>,
                         Changed<ComputedUiTargetCamera>,
                         Changed<BackgroundColor>,
+                        Changed<BackgroundPaint>,
                         Changed<OuterColor>,
                     )>,
                     Or<(
@@ -545,6 +547,7 @@ pub fn extract_uinode_changes(
         mut removed_calculated_clip_query,
         mut removed_computed_ui_target_camera_query,
         mut removed_background_color_query,
+        mut removed_background_paint_query,
         mut removed_outer_color_query,
     ): (
         Extract<RemovedComponents<ComputedNode>>,
@@ -554,6 +557,7 @@ pub fn extract_uinode_changes(
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<ComputedUiTargetCamera>>,
         Extract<RemovedComponents<BackgroundColor>>,
+        Extract<RemovedComponents<BackgroundPaint>>,
         Extract<RemovedComponents<OuterColor>>,
     ),
     (
@@ -645,6 +649,7 @@ pub fn extract_uinode_changes(
             .chain(removed_calculated_clip_query.read())
             .chain(removed_computed_ui_target_camera_query.read())
             .chain(removed_background_color_query.read())
+            .chain(removed_background_paint_query.read())
             .chain(removed_outer_color_query.read())
             .chain(removed_triangle_query.read())
             .chain(removed_image_node_query.read())
@@ -760,6 +765,7 @@ pub fn extract_uinode_background_colors(
             Option<&CalculatedClip>,
             &ComputedUiTargetCamera,
             &BackgroundColor,
+            Option<&BackgroundPaint>,
             Option<&OuterColor>,
             Option<&UiTriangle>,
         )>,
@@ -778,6 +784,7 @@ pub fn extract_uinode_background_colors(
         clip,
         camera,
         background_color,
+        background_paint,
         maybe_outer_color,
         triangle,
     ) in extracted_uinodes
@@ -823,7 +830,9 @@ pub fn extract_uinode_background_colors(
                         atlas_scaling: None,
                         flip_x: false,
                         flip_y: false,
-                        border: uinode.border(),
+                        border: background_paint.map_or(uinode.border(), |paint| {
+                            uinode.visual_box_inset(paint.clip)
+                        }),
                         border_radius: uinode.border_radius(),
                         node_type: triangle.map_or(NodeType::Rect, |shape| NodeType::Triangle(*shape)),
                     },
@@ -939,6 +948,10 @@ pub fn extract_inline_images(
     }
 }
 
+fn ui_image_has_paint(image: &ImageNode) -> bool {
+    !image.color.is_fully_transparent() && image.image.id() != TRANSPARENT_IMAGE_HANDLE.id()
+}
+
 pub fn extract_uinode_images(
     mut commands: Commands,
     extracted_uinodes: ResMut<ExtractedUiNodes>,
@@ -984,8 +997,7 @@ pub fn extract_uinode_images(
 
         // Skip invisible images
         if !inherited_visibility.get()
-            || image.color.is_fully_transparent()
-            || image.image.id() == TRANSPARENT_IMAGE_HANDLE.id()
+            || !ui_image_has_paint(image)
             || image.image_mode.uses_slices()
             || visual_box.size().cmple(Vec2::ZERO).any()
         {

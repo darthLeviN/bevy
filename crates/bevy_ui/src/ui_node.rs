@@ -251,11 +251,7 @@ impl ComputedNode {
     ) -> Rect {
         let mut clip_rect = Rect::from_center_size(Vec2::ZERO, self.size);
 
-        let clip_inset = match overflow_clip_margin.visual_box {
-            VisualBox::BorderBox => BorderRect::ZERO,
-            VisualBox::ContentBox => self.content_inset(),
-            VisualBox::PaddingBox => self.border(),
-        };
+        let clip_inset = self.visual_box_inset(overflow_clip_margin.visual_box);
 
         clip_rect =
             clip_rect.inflate(overflow_clip_margin.margin.max(0.) / self.inverse_scale_factor);
@@ -273,6 +269,15 @@ impl ComputedNode {
         }
 
         clip_rect
+    }
+
+    /// Returns the inset from the outer border to the selected box in physical pixels.
+    pub fn visual_box_inset(&self, visual_box: VisualBox) -> BorderRect {
+        match visual_box {
+            VisualBox::BorderBox => BorderRect::ZERO,
+            VisualBox::PaddingBox => self.border(),
+            VisualBox::ContentBox => self.content_inset(),
+        }
     }
 
     /// Returns the node's border-box in object-centered physical coordinates.
@@ -2598,6 +2603,56 @@ impl Default for BackgroundColor {
 impl<T: Into<Color>> From<T> for BackgroundColor {
     fn from(color: T) -> Self {
         Self(color.into())
+    }
+}
+
+/// Repetition of a background gradient's image tile, independent of gradient stops.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Reflect)]
+#[reflect(Default, Debug, PartialEq, Clone)]
+#[cfg_attr(
+    feature = "serialize",
+    derive(serde::Serialize, serde::Deserialize),
+    reflect(Serialize, Deserialize)
+)]
+pub enum BackgroundRepeat {
+    /// Repeat in both directions.
+    #[default]
+    Repeat,
+    /// Paint only one tile.
+    NoRepeat,
+    /// Repeat in the horizontal direction only.
+    RepeatX,
+    /// Repeat in the vertical direction only.
+    RepeatY,
+}
+
+/// CSS-style positioning and clipping of a node's background paint.
+///
+/// A background gradient uses all three fields; a solid background color uses
+/// only `clip`. Native nodes without this component keep their original painting rules.
+#[derive(Component, Copy, Clone, Debug, PartialEq, Eq, Reflect)]
+#[reflect(Component, Default, Debug, PartialEq, Clone)]
+#[cfg_attr(
+    feature = "serialize",
+    derive(serde::Serialize, serde::Deserialize),
+    reflect(Serialize, Deserialize)
+)]
+pub struct BackgroundPaint {
+    /// The box used to size and position each gradient tile.
+    pub origin: VisualBox,
+    /// The box used to clip the background, including its corner radii.
+    pub clip: VisualBox,
+    /// How the gradient image repeats outside its positioning box.
+    pub repeat: BackgroundRepeat,
+}
+
+impl Default for BackgroundPaint {
+    fn default() -> Self {
+        Self {
+            origin: VisualBox::PaddingBox,
+            clip: VisualBox::BorderBox,
+            repeat: BackgroundRepeat::Repeat,
+        }
     }
 }
 

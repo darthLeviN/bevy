@@ -310,8 +310,7 @@ pub fn extract_ui_texture_slices(
 
         // Skip invisible images
         if !inherited_visibility.get()
-            || image.color.is_fully_transparent()
-            || image.image.id() == TRANSPARENT_IMAGE_HANDLE.id()
+            || !ui_image_has_paint(image)
             || visual_box.size().cmple(Vec2::ZERO).any()
         {
             continue;
