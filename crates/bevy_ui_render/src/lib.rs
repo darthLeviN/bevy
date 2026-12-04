@@ -384,6 +384,7 @@ pub struct ExtractedUiNode {
     pub transform: Affine2,
 }
 
+
 /// The type of UI node.
 /// This is used to determine how to render the UI node.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2271,6 +2272,7 @@ pub fn queue_uinodes(
         for (render_entity, extracted_uinode) in extracted_sub_uinodes.iter() {
             let pipeline = if matches!(extracted_uinode.item, ExtractedUiItem::Glyphs { .. }) {
                 *glyph_pipeline
+
             } else {
                 *shape_pipeline
             };
@@ -2464,7 +2466,19 @@ pub fn prepare_uinodes(
                         } else {
                             rect_size
                         };
-                        let points = QUAD_VERTEX_POSITIONS.map(|pos| pos * quad_size);
+                        let mut corners = QUAD_VERTEX_POSITIONS;
+                        let polygon = match node_type {
+                            NodeType::Triangle(UiTriangle::FillUp) => {
+                                corners[1] = (corners[0] + corners[1]) * 0.5;
+                                1..4
+                            }
+                            NodeType::Triangle(UiTriangle::FillDown) => {
+                                corners[2] = (corners[2] + corners[3]) * 0.5;
+                                0..3
+                            }
+                            _ => 0..4,
+                        };
+                        let points = corners.map(|pos| pos * quad_size);
                         let positions = points.map(|pos| transform.transform_point2(pos));
 
                         let uvs = if flags == shader_flags::UNTEXTURED {
@@ -2501,7 +2515,7 @@ pub fn prepare_uinodes(
                             NodeType::Inverted => {
                                 flags |= INVERT;
                             }
-                            NodeType::Triangle(direction) => {
+                            NodeType::Triangle(direction @ (UiTriangle::Up | UiTriangle::Down)) => {
                                 flags |= shader_flags::TRIANGLE;
                                 if direction == UiTriangle::Down {
                                     flags |= shader_flags::TRIANGLE_DOWN;
@@ -2517,7 +2531,7 @@ pub fn prepare_uinodes(
                                 (positions[1], (uvs[1], points[1])),
                                 (positions[2], (uvs[2], points[2])),
                                 (positions[3], (uvs[3], points[3])),
-                            ],
+                            ][polygon],
                             |a, b, t| (a.0.lerp(b.0, t), a.1.lerp(b.1, t)),
                         );
                         if vertices.is_empty() {

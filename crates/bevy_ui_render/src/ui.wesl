@@ -408,6 +408,7 @@ fn ui_output(color: vec4<f32>) -> vec4<f32> {
     return color;
 }
 
+
 @fragment
 fn glyph_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(sprite_texture, sprite_sampler, in.uv);

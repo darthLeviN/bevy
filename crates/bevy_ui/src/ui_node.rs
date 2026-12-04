@@ -2568,13 +2568,17 @@ pub enum GridPlacementError {
     InvalidZeroSpan,
 }
 
-/// Draws the node's background as an antialiased triangle instead of a rectangle.
-/// The triangle points toward the top or bottom of the node, with a one-pixel
-/// inset to leave room for edge coverage.
+/// Draws the node's background as a triangle instead of a rectangle.
 #[derive(Component, Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UiTriangle {
+    /// Upward glyph with a one-pixel inset for shader antialiasing.
     Up,
+    /// Downward glyph with a one-pixel inset for shader antialiasing.
     Down,
+    /// Filled path from the top midpoint to the two bottom corners of the node.
+    FillUp,
+    /// Filled path from the bottom midpoint to the two top corners of the node.
+    FillDown,
 }
 
 /// The background color of the node
