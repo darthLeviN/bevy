@@ -37,8 +37,9 @@ bevy_platform = { path = "../bevy_platform", version = "0.20.1", default-feature
 ] }
 
 # other
-taffy = { version = "0.14", default-features = false, features = [
+taffy = { path = "../../vendor/taffy-0.14.0", version = "0.14", default-features = false, features = [
   "std",
+  "calc",
   "block_layout",
   "flexbox",
   "grid",

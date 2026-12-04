@@ -1,7 +1,7 @@
-use bevy_platform::collections::hash_map::Entry;
+use bevy_platform::collections::{hash_map::Entry, HashMap};
 use core::fmt;
 use core::ops::{Deref, DerefMut};
-use taffy::NodeId;
+use taffy::{util::MaybeResolve, Dimension, NodeId};
 use taffy::{Style, TaffyTree, TraversePartialTree};
 use thiserror::Error;
 
@@ -14,7 +14,10 @@ use bevy_ecs::{
 use bevy_math::{UVec2, Vec2};
 use bevy_utils::default;
 
-use crate::{layout::convert, LayoutContext, Measure, MeasureArgs, Node, NodeMeasure};
+use crate::{
+    layout::convert, DeferredLayoutLength, DeferredUiSize, LayoutContext, Measure, MeasureArgs, Node,
+    NodeMeasure,
+};
 use bevy_text::FontCx;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -43,13 +46,21 @@ impl From<NodeId> for LayoutNode {
 
 pub(crate) struct UiTree<T>(TaffyTree<T>);
 
-#[expect(unsafe_code, reason = "TaffyTree is safe as long as calc is not used")]
-// SAFETY: Taffy Tree becomes thread unsafe when you use the calc feature, which we do not implement
+#[expect(unsafe_code, reason = "Bevy uses calc pointers exclusively as opaque lookup tokens")]
+// SAFETY: NodeMeasure is Send + Sync. Bevy's calc handles are address tokens,
+// never dereferenced by Bevy or Taffy. The resolver and its data are Send + Sync.
 unsafe impl Send for UiTree<NodeMeasure> {}
 
-#[expect(unsafe_code, reason = "TaffyTree is safe as long as calc is not used")]
-// SAFETY: Taffy Tree becomes thread unsafe when you use the calc feature, which we do not implement
+#[expect(unsafe_code, reason = "Bevy uses calc pointers exclusively as opaque lookup tokens")]
+// SAFETY: As above; shared access cannot mutate either styles or resolver data.
 unsafe impl Sync for UiTree<NodeMeasure> {}
+
+// Taffy reserves the low three bits of a calc handle.
+#[repr(align(8))]
+struct DeferredEntry {
+    value: DeferredLayoutLength,
+    context: LayoutContext,
+}
 
 impl<T> Deref for UiTree<T> {
     type Target = TaffyTree<T>;
@@ -70,6 +81,8 @@ pub struct UiSurface {
     pub(super) entity_to_taffy: EntityHashMap<LayoutNode>,
     pub(super) taffy: UiTree<NodeMeasure>,
     taffy_children_scratch: Vec<NodeId>,
+    deferred_handles: EntityHashMap<[Option<usize>; 2]>,
+    deferred_values: HashMap<usize, Box<DeferredEntry>>,
     #[cfg(feature = "ghost_nodes")]
     pub(super) dirty_ghost_children_scratch: EntityHashSet,
 }
@@ -104,6 +117,8 @@ impl Default for UiSurface {
             entity_to_taffy: Default::default(),
             taffy,
             taffy_children_scratch: Vec::new(),
+            deferred_handles: Default::default(),
+            deferred_values: Default::default(),
             #[cfg(feature = "ghost_nodes")]
             dirty_ghost_children_scratch: EntityHashSet::new(),
         }
@@ -118,8 +133,35 @@ impl UiSurface {
         layout_context: &LayoutContext,
         entity: Entity,
         node: &Node,
-        mut new_node_context: Option<NodeMeasure>,
+        new_node_context: Option<NodeMeasure>,
     ) {
+        self.upsert_node_with_deferred_size(layout_context, entity, node, new_node_context, None);
+    }
+
+    pub(super) fn upsert_node_with_deferred_size(
+        &mut self,
+        layout_context: &LayoutContext,
+        entity: Entity,
+        node: &Node,
+        mut new_node_context: Option<NodeMeasure>,
+        deferred: Option<&DeferredUiSize>,
+    ) {
+        let mut style = convert::from_node(node, layout_context);
+        self.clear_deferred_size(entity);
+        if let Some(deferred) = deferred {
+            let mut add = |value: &DeferredLayoutLength, dimension: &mut taffy::Dimension| {
+                let entry = Box::new(DeferredEntry { value: value.clone(), context: *layout_context });
+                let handle = core::ptr::from_ref(&*entry).cast::<()>();
+                *dimension = taffy::Dimension::calc(handle);
+                self.deferred_values.insert(handle.addr(), entry);
+                handle.addr()
+            };
+            let width = deferred.width.as_ref().map(|value| add(value, &mut style.size.width));
+            let height = deferred.height.as_ref().map(|value| add(value, &mut style.size.height));
+            if width.is_some() || height.is_some() {
+                self.deferred_handles.insert(entity, [width, height]);
+            }
+        }
         let taffy = &mut self.taffy;
 
         match self.entity_to_taffy.entry(entity) {
@@ -132,16 +174,24 @@ impl UiSurface {
                 }
 
                 taffy
-                    .set_style(taffy_node.id, convert::from_node(node, layout_context))
+                    .set_style(taffy_node.id, style)
                     .unwrap();
             }
             Entry::Vacant(entry) => {
                 let taffy_node = if let Some(measure) = new_node_context.take() {
-                    taffy.new_leaf_with_context(convert::from_node(node, layout_context), measure)
+                    taffy.new_leaf_with_context(style, measure)
                 } else {
-                    taffy.new_leaf(convert::from_node(node, layout_context))
+                    taffy.new_leaf(style)
                 };
                 entry.insert(taffy_node.unwrap().into());
+            }
+        }
+    }
+
+    fn clear_deferred_size(&mut self, entity: Entity) {
+        if let Some(handles) = self.deferred_handles.remove(&entity) {
+            for handle in handles.into_iter().flatten() {
+                self.deferred_values.remove(&handle);
             }
         }
     }
@@ -237,8 +287,13 @@ impl UiSurface {
             height: taffy::style::AvailableSpace::Definite(render_target_resolution.y as f32),
         };
 
+        let values = &self.deferred_values;
+        let resolve = |handle: *const (), basis| {
+            let entry = &values[&handle.addr()];
+            entry.value.resolve(basis, &entry.context)
+        };
         self.taffy
-            .compute_layout_with_measure(
+            .compute_layout_with_measure_and_calc(
                 implicit_viewport_node,
                 available_space,
                 |layout_input: taffy::LayoutInput,
@@ -249,10 +304,35 @@ impl UiSurface {
                     taffy::compute_leaf_layout(
                         layout_input,
                         style,
-                        |_, _| 0.0,
+                        resolve,
                         |known_dimensions, available_space| {
                             context
                                 .map(|ctx| {
+                                    // MeasureArgs exposes resolved style to custom measurers.
+                                    // Use the same containing basis as Taffy's leaf algorithm.
+                                    let resolved_style;
+                                    let style = if style.size.width.into_raw().is_calc()
+                                        || style.size.height.into_raw().is_calc()
+                                    {
+                                        let resolve_dimension = |dimension: Dimension, basis: Option<f32>| {
+                                            if dimension.into_raw().is_calc() {
+                                                dimension.maybe_resolve(basis, resolve)
+                                                    .map_or_else(Dimension::auto, Dimension::length)
+                                            } else {
+                                                dimension
+                                            }
+                                        };
+                                        resolved_style = Style {
+                                            size: taffy::Size {
+                                                width: resolve_dimension(style.size.width, layout_input.parent_size.width),
+                                                height: resolve_dimension(style.size.height, layout_input.parent_size.height),
+                                            },
+                                            ..style.clone()
+                                        };
+                                        &resolved_style
+                                    } else {
+                                        style
+                                    };
                                     let mut measure_args = MeasureArgs {
                                         known_width: known_dimensions.width,
                                         known_height: known_dimensions.height,
@@ -282,6 +362,7 @@ impl UiSurface {
                         },
                     )
                 },
+                &resolve,
             )
             .unwrap();
     }
@@ -299,6 +380,7 @@ impl UiSurface {
                 }
             }
             self.root_entity_to_viewport_node.remove(&entity);
+            self.clear_deferred_size(entity);
         }
     }
 

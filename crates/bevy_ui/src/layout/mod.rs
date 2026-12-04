@@ -27,8 +27,11 @@ use bevy_log::warn;
 pub(crate) mod clipping;
 mod convert;
 pub mod debug;
+mod deferred_size;
+pub use deferred_size::{DeferredLayoutLength, DeferredUiSize};
 pub mod ui_surface;
 
+#[derive(Clone, Copy)]
 pub struct LayoutContext {
     pub scale_factor: f32,
     pub physical_size: Vec2,
@@ -112,6 +115,7 @@ pub fn ui_layout_system(
         Ref<EmSize>,
         &mut ContentSize,
         Ref<ComputedUiRenderTargetInfo>,
+        Option<Ref<DeferredUiSize>>,
     )>,
     added_node_query: Query<(), Added<Node>>,
     added_fixed_node_query: Query<Entity, Added<FixedNode>>,
@@ -135,6 +139,7 @@ pub fn ui_layout_system(
         RemovedComponents<FixedNode>,
     ),
     rem_size: Res<RemSize>,
+    mut removed_deferred_sizes: RemovedComponents<DeferredUiSize>,
     #[cfg(feature = "ghost_nodes")]
     (mut removed_ghost_nodes, added_ghost_node_query, ghost_node_query): (
         RemovedComponents<GhostNode>,
@@ -145,14 +150,18 @@ pub fn ui_layout_system(
     // `Val::Rem` resolves from rem size so need to recalc when this changes
     let rem_size_changed = rem_size.is_changed();
 
+    let removed_deferred_sizes: EntityHashSet = removed_deferred_sizes.read().collect();
+
     // Sync Node and ContentSize to Taffy for all nodes
     node_query.iter_mut().for_each(
-        |(entity, node, em_size, mut content_size, computed_target)| {
+        |(entity, node, em_size, mut content_size, computed_target, deferred_size)| {
             if computed_target.is_changed()
                 || node.is_changed()
                 || content_size.is_changed()
                 || rem_size_changed
                 || em_size.is_changed()
+                || deferred_size.as_ref().is_some_and(|size| size.is_changed())
+                || removed_deferred_sizes.contains(&entity)
             {
                 let layout_context = LayoutContext::new(
                     computed_target.scale_factor,
@@ -164,7 +173,9 @@ pub fn ui_layout_system(
                     ui_surface.try_remove_node_context(entity);
                 }
                 let measure = content_size.bypass_change_detection().measure.take();
-                ui_surface.upsert_node(&layout_context, entity, &node, measure);
+                ui_surface.upsert_node_with_deferred_size(
+                    &layout_context, entity, &node, measure, deferred_size.as_deref(),
+                );
             }
         },
     );
@@ -264,7 +275,7 @@ pub fn ui_layout_system(
             ui_root_entity,
         );
 
-        let Ok((_, _, _, _, computed_target)) = node_query.get(ui_root_entity) else {
+        let Ok((_, _, _, _, computed_target, _)) = node_query.get(ui_root_entity) else {
             warn!("UI root {ui_root_entity} not found");
             continue;
         };
@@ -529,7 +540,7 @@ mod tests {
         prelude::*,
         ui_layout_system,
         update::propagate_ui_target_cameras,
-        ContentSize, LayoutContext,
+        ContentSize, DeferredLayoutLength, DeferredUiSize, LayoutContext,
     };
     use bevy_app::{App, HierarchyPropagatePlugin, PostUpdate, PropagateSet, TaskPoolPlugin};
     use bevy_camera::{Camera, Camera2d, ComputedCameraValues, RenderTargetInfo, Viewport};
@@ -613,6 +624,47 @@ mod tests {
         ));
 
         app
+    }
+
+    #[test]
+    fn deferred_size_uses_current_basis_and_removal_restores_node_width() {
+        let mut app = setup_ui_test_app();
+        let world = app.world_mut();
+        let parent = world
+            .spawn(Node { width: Val::Px(300.), ..default() })
+            .id();
+        let child = world
+            .spawn((
+                Node { width: Val::Px(42.), ..default() },
+                DeferredUiSize {
+                    width: Some(DeferredLayoutLength::new(|basis, cx| {
+                        (basis * 0.85).min(360. * cx.scale_factor)
+                    })),
+                    height: None,
+                },
+                ChildOf(parent),
+            ))
+            .id();
+        let width = |app: &App| app.world().get::<ComputedNode>(child).unwrap().size().x;
+
+        app.update();
+        assert_eq!(width(&app), 255.);
+        app.world_mut().get_mut::<Node>(parent).unwrap().width = Val::Px(600.);
+        app.update();
+        assert_eq!(width(&app), 360.);
+
+        // A container uses the tree resolver, not the leaf measurement callback.
+        let world = app.world_mut();
+        world.spawn((Node::default(), ChildOf(child)));
+        world.get_mut::<DeferredUiSize>(child).unwrap().width =
+            Some(DeferredLayoutLength::new(|basis, cx| {
+                (basis * 0.75).max(360. * cx.scale_factor)
+            }));
+        app.update();
+        assert_eq!(width(&app), 450.);
+        app.world_mut().entity_mut(child).remove::<DeferredUiSize>();
+        app.update();
+        assert_eq!(width(&app), 42.);
     }
 
     #[test]

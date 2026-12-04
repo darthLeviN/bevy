@@ -46,6 +46,7 @@ members = [
 exclude = [
   # Integration tests are not part of the workspace
   "tests-integration",
+  "vendor/taffy-0.14.0",
 ]
 
 [workspace.lints.clippy]
