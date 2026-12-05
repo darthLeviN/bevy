@@ -19,6 +19,7 @@ pub mod ui_filter;
 mod ui_filter_render;
 
 pub use ui_filter::{ExtractedUiFilters, UiFilterGroup};
+
 pub mod ui_material;
 mod ui_material_pipeline;
 pub mod ui_texture_slice_pipeline;

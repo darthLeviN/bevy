@@ -155,6 +155,7 @@ impl GpuFrameTimings {
     pub fn drain(&self) -> Vec<GpuFrameTiming> {
         self.0.lock().unwrap().drain(..).collect()
     }
+
 }
 
 /// Allows recording diagnostic spans.

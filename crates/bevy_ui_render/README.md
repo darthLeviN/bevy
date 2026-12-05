@@ -64,7 +64,13 @@ transformed border box. Image RGB is ignored. The renderer blends the masked
 capture into the existing target, restricted to that box, without changing
 layout or picking. Vector-image providers can supply a device-resolution
 `UiMaskRaster`; the authored image still determines the tile's intrinsic size,
-and the renderer samples the raster without changing the tile placement.
+and the renderer samples the raster without changing the tile placement. The
+renderer reuses filter groups while their hierarchy and effect inputs match,
+and reuses prepared plans, clip buffers, and bindings until their inputs change.
+For a mask over one untextured rectangle, it retains only the cropped paint
+capture keyed by the extracted draw and mask bounds, so unchanged icons need
+only the final composite into the current target. Multi-draw and nested masks
+still use the ordinary subtree capture.
 
 The isolated `centered_contain_mask_composites_alpha_without_tinting_or_repeating`
 regression exercises the production pass planner and shader with opaque,

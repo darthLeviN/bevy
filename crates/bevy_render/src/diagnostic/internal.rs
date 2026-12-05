@@ -114,6 +114,7 @@ impl DiagnosticsRecorder {
             return None;
         };
         frame.pass_queries.push((begin, end));
+
         Some((frame.timestamps_query_set.as_ref().unwrap().clone(), begin, end))
     }
 
@@ -284,6 +285,7 @@ struct FrameData {
     callback: Option<Box<dyn FnOnce(RenderDiagnostics) + Send + Sync + 'static>>,
     frame_tag: Option<u64>,
     pass_queries: Vec<(u32, u32)>,
+
     missed_passes: u32,
     #[cfg(feature = "tracing-tracy")]
     tracy_gpu_context: Option<tracy_client::GpuContext>,
@@ -364,6 +366,7 @@ impl FrameData {
             callback: None,
             frame_tag: None,
             pass_queries: Vec::new(),
+
             missed_passes: 0,
             #[cfg(feature = "tracing-tracy")]
             tracy_gpu_context,
@@ -373,6 +376,7 @@ impl FrameData {
     fn begin(&mut self) {
         self.frame_tag = None;
         self.pass_queries.clear();
+
         self.missed_passes = 0;
         self.num_timestamps = 0;
         self.num_pipeline_statistics = 0;
@@ -614,7 +618,7 @@ impl FrameData {
 
             callback(RenderDiagnostics {
                 diagnostics,
-                gpu: GpuFrameTiming { frame_tag: self.frame_tag, elapsed_ms: None, timed_passes: 0, missed_passes: self.missed_passes },
+                gpu: GpuFrameTiming { frame_tag: self.frame_tag, missed_passes: self.missed_passes, ..Default::default() },
             });
             return;
         };
@@ -772,6 +776,7 @@ impl FrameData {
             gpu: GpuFrameTiming {
                 frame_tag: self.frame_tag,
                 elapsed_ms: pass_total_ms(&timestamps, &self.pass_queries, timestamp_period_ns),
+
                 timed_passes: self.pass_queries.len() as u32,
                 missed_passes: self.missed_passes,
             },
@@ -798,6 +803,7 @@ pub struct RenderDiagnostics {
 pub struct GpuFrameTiming {
     pub frame_tag: Option<u64>,
     pub elapsed_ms: Option<f64>,
+
     pub timed_passes: u32,
     pub missed_passes: u32,
 }
@@ -958,20 +964,38 @@ mod tests {
         assert_eq!(pass_total_ms(&timestamps, &[(0, 6)], 1.0), None);
     }
 
+    fn record_test_ui_pass(recorder: &DiagnosticsRecorder, device: &RenderDevice, encoder: &mut CommandEncoder) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None, size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        drop(recorder.begin_render_pass(encoder, &wgpu::RenderPassDescriptor {
+            label: Some("ui_filter_effect"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view, depth_slice: None, resolve_target: None, ops: Default::default(),
+            })],
+            ..Default::default()
+        }));
+    }
+
     #[test]
     fn base_timestamp_feature_plans_render_and_compute_boundaries() {
         let (device, queue) = crate::test_utils::create_dummy_device_with_features(Features::TIMESTAMP_QUERY);
-        let info = RenderAdapterInfo(wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Noop));
+        let info = RenderAdapterInfo::new(wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Noop));
         let mut recorder = DiagnosticsRecorder::new(&info, &device, &queue);
         recorder.begin_frame();
         recorder.set_frame_tag(Some(42));
         let mut encoder = device.create_command_encoder(&Default::default());
         drop(recorder.begin_compute_pass(&mut encoder, &Default::default()));
-        drop(recorder.begin_render_pass(&mut encoder, &Default::default()));
+        record_test_ui_pass(&recorder, &device, &mut encoder);
         let frame = recorder.current_frame_lock();
         assert!(!frame.supports_timestamps_inside_encoders);
         assert!(!frame.supports_timestamps_inside_passes);
         assert_eq!(frame.pass_queries, [(0, 1), (2, 3)]);
+
         assert_eq!(frame.frame_tag, Some(42));
         drop(frame);
         recorder.resolve(&mut encoder);
@@ -999,12 +1023,12 @@ mod tests {
     #[test]
     fn unsupported_device_can_encode_both_pass_kinds_without_query_features() {
         let (device, queue) = crate::test_utils::create_dummy_device();
-        let info = RenderAdapterInfo(wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Noop));
+        let info = RenderAdapterInfo::new(wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Noop));
         let mut recorder = DiagnosticsRecorder::new(&info, &device, &queue);
         recorder.begin_frame();
         let mut encoder = device.create_command_encoder(&Default::default());
         drop(recorder.begin_compute_pass(&mut encoder, &Default::default()));
-        drop(recorder.begin_render_pass(&mut encoder, &Default::default()));
+        record_test_ui_pass(&recorder, &device, &mut encoder);
         assert_eq!(recorder.current_frame_lock().num_timestamps, 0);
         recorder.resolve(&mut encoder);
         queue.submit([encoder.finish()]);

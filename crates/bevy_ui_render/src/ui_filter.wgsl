@@ -15,6 +15,7 @@ struct Params {
     mask_local_x: vec3<f32>,
     mask_local_y: vec3<f32>,
     mask_box_size: vec2<f32>,
+    capture_origin: vec2<f32>,
     mask_repeat: u32,
 };
 
@@ -181,7 +182,7 @@ fn fragment(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
     if params.mode == 6u {
         if any(p < params.output_clip.xy) || any(p >= params.output_clip.zw) { return vec4(0.0); }
-        let source = textureLoad(source_texture, pixel, 0);
+        let source = textureLoad(source_texture, pixel - vec2<i32>(params.capture_origin), 0);
         let paint = select(source, from_css(source, params.backdrop_space), params.source_space == 1u);
         return paint * image_mask_alpha(p);
     }

@@ -55,7 +55,7 @@ impl Slot {
     }
 }
 
-#[derive(Clone, Copy, ShaderType, Default)]
+#[derive(Clone, Copy, PartialEq, ShaderType, Default)]
 pub(super) struct Params {
     pub(super) color: Vec4,
     shadow_clip: Vec4,
@@ -73,6 +73,7 @@ pub(super) struct Params {
     mask_local_x: Vec3,
     mask_local_y: Vec3,
     mask_box_size: Vec2,
+    capture_origin: Vec2,
     mask_repeat: u32,
 }
 
@@ -80,6 +81,11 @@ impl Params {
     #[cfg(test)]
     pub(super) fn tile(&self) -> Vec2 {
         self.scale.recip()
+    }
+
+    pub(super) fn with_capture_origin(mut self, x: u32, y: u32) -> Self {
+        self.capture_origin = Vec2::new(x as f32, y as f32);
+        self
     }
 
     pub(super) fn copy_backdrop() -> Self {

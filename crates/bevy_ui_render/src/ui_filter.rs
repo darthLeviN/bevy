@@ -3,12 +3,13 @@
 use bevy_asset::AssetId;
 use bevy_camera::visibility::InheritedVisibility;
 use bevy_ecs::{
-    entity::EntityHashMap,
-    prelude::{ChildOf, Entity, Query, Res, ResMut, Resource},
+    entity::{EntityHashMap, EntityHashSet},
+    prelude::{Changed, ChildOf, Entity, Local, Or, Query, RemovedComponents, Res, ResMut, Resource, With},
     system::SystemParam,
 };
 use bevy_image::Image;
 use bevy_math::{Affine2, Rect, Vec2};
+
 use bevy_render::{sync_world::MainEntity, Extract};
 use bevy_ui::{
     BackgroundRepeat, CalculatedClip, ComputedNode, Display, Node, UiFilter, UiFilterOperation,
@@ -26,7 +27,7 @@ use crate::{
 ///
 /// `members` are existing UI entities in back-to-front stack order. The plan is
 /// render-only: it does not create or modify entities in either ECS world.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UiFilterGroup {
     /// Existing node carrying the filter.
     pub root: Entity,
@@ -44,7 +45,7 @@ pub struct UiFilterGroup {
 }
 
 /// A mask image and its positioning box in camera-local physical coordinates.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExtractedUiMask {
     pub(crate) image: AssetId<Image>,
     pub(crate) source: AssetId<Image>,
@@ -83,7 +84,7 @@ impl ExtractedUiFilters {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct FilterNode {
     entity: Entity,
     parent: Option<Entity>,
@@ -94,30 +95,20 @@ struct FilterNode {
     eligible: bool,
 }
 
+
 /// Builds subtree membership without changing the source stack or hierarchy.
-fn build_filter_groups(stack: &[Entity], nodes: &[FilterNode]) -> Vec<UiFilterGroup> {
-    let mut parents = EntityHashMap::default();
-    let mut filters = Vec::new();
-    for node in nodes {
-        parents.insert(node.entity, node.parent);
-
-        if node.eligible && (!node.operations.is_empty() || node.mask.is_some()) {
-            filters.push((
-                node.entity,
-                node.operations.clone(),
-                node.scale_factor,
-                node.clip.clone(),
-                node.mask,
-            ));
-        }
-    }
-
+fn build_filter_groups_from_parents(
+    stack: &[Entity], nodes: &[FilterNode], parents: &EntityHashMap<Option<Entity>>,
+) -> Vec<UiFilterGroup> {
     let mut groups = Vec::new();
-    for (root, operations, scale_factor, clip, mask) in filters {
+    for node in nodes.iter().filter(|node| node.eligible && (!node.operations.is_empty() || node.mask.is_some())) {
+        let root = node.entity;
+
         let mut members = Vec::new();
         for &entity in stack {
             let mut current = Some(entity);
             while let Some(candidate) = current {
+
                 if candidate == root {
                     members.push(entity);
                     break;
@@ -129,10 +120,10 @@ fn build_filter_groups(stack: &[Entity], nodes: &[FilterNode]) -> Vec<UiFilterGr
             groups.push(UiFilterGroup {
                 root,
                 members,
-                operations,
-                scale_factor,
-                clip,
-                mask,
+                operations: node.operations.clone(),
+                scale_factor: node.scale_factor,
+                clip: node.clip.clone(),
+                mask: node.mask,
             });
         }
     }
@@ -144,6 +135,26 @@ fn build_filter_groups(stack: &[Entity], nodes: &[FilterNode]) -> Vec<UiFilterGr
             .unwrap_or(usize::MAX)
     });
     groups
+}
+
+#[cfg(test)]
+fn build_filter_groups(stack: &[Entity], nodes: &[FilterNode]) -> Vec<UiFilterGroup> {
+    let parents = nodes.iter().map(|node| (node.entity, node.parent)).collect();
+    build_filter_groups_from_parents(stack, nodes, &parents)
+}
+
+#[derive(Default)]
+pub(crate) struct FilterExtractionCache {
+    stack: Vec<Entity>,
+    ancestry: EntityHashSet,
+    effects: Vec<FilterNode>,
+    next_effects: Vec<FilterNode>,
+}
+
+impl FilterExtractionCache {
+    fn reusable(&self, stack: &[Entity], hierarchy_changed: bool) -> bool {
+        !hierarchy_changed && self.stack == stack && self.effects == self.next_effects
+    }
 }
 
 #[derive(Resource, Default)]
@@ -179,9 +190,9 @@ pub(crate) fn extract_material_bounds<M: UiMaterial>(
 pub(crate) fn extract_ui_filters(
     mut extracted: ResMut<ExtractedUiFilters>,
     stack: Extract<Res<UiStack>>,
-    filters: Extract<Query<&UiFilter>>,
-    opacities: Extract<Query<&UiOpacity>>,
-    masks: Extract<Query<&UiMask>>,
+    parents: Extract<Query<(Entity, &ChildOf)>>,
+    changed_parents: Extract<Query<Entity, Changed<ChildOf>>>,
+    mut removed_parents: Extract<RemovedComponents<ChildOf>>,
     nodes: Extract<
         Query<(
             Entity,
@@ -195,19 +206,16 @@ pub(crate) fn extract_ui_filters(
             Option<&InheritedVisibility>,
             Option<&Node>,
             Option<&CalculatedClip>,
-        )>,
+        ), Or<(With<UiFilter>, With<UiOpacity>, With<UiMask>)>>,
     >,
+
+    mut cache: Local<FilterExtractionCache>,
 ) {
-    if !filters.iter().any(|filter| !filter.is_empty())
-        && !opacities.iter().any(opacity_is_active)
-        && !masks.iter().any(|mask| mask.image.is_some())
-    {
-        extracted.groups.clear();
-        return;
-    }
-    let nodes = nodes
-        .iter()
-        .map(
+    let cache = &mut *cache;
+    let removals = removed_parents.read().fold(false, |changed, entity| changed | cache.ancestry.contains(&entity));
+    let hierarchy_changed = removals || changed_parents.iter().any(|entity| cache.ancestry.contains(&entity));
+    cache.next_effects.clear();
+    cache.next_effects.extend(nodes.iter().filter_map(
             |(entity, parent, filter, opacity, mask, raster, transform, computed, visibility, node, clip)| {
                 let operations = filter_operations(filter, opacity);
                 let mask = mask.and_then(|mask| {
@@ -223,32 +231,46 @@ pub(crate) fn extract_ui_filters(
                         repeat: mask.repeat,
                     })
                 });
-                let active = !operations.is_empty() || mask.is_some();
-                let scale_factor = if active {
-                    computed.map_or(1.0, |computed| computed.inverse_scale_factor.recip())
-                } else {
-                    1.0
-                };
+                if operations.is_empty() && mask.is_none() { return None; }
+                let scale_factor = computed.map_or(1.0, |computed| computed.inverse_scale_factor.recip());
 
-                FilterNode {
+                Some(FilterNode {
                     entity,
                     parent: parent.map(ChildOf::parent),
                     operations,
                     scale_factor,
-                    clip: if active { clip.cloned() } else { None },
+                    clip: clip.cloned(),
                     mask,
                     eligible: filter_group_is_renderable(
-                        active,
+                        true,
                         computed,
                         visibility,
                         node,
                         clip,
                     ),
-                }
+                })
             },
-        )
-        .collect::<Vec<_>>();
-    extracted.groups = build_filter_groups(&stack.uinodes, &nodes);
+        ));
+    if cache.next_effects.is_empty() {
+        if !extracted.groups.is_empty() { extracted.groups.clear(); }
+        cache.effects.clear();
+        return;
+    }
+    cache.next_effects.sort_unstable_by_key(|node| node.entity);
+    if cache.reusable(&stack.uinodes, hierarchy_changed) { return; }
+    cache.stack.clone_from(&stack.uinodes);
+    core::mem::swap(&mut cache.effects, &mut cache.next_effects);
+    cache.ancestry.clear();
+    let mut hierarchy = EntityHashMap::default();
+    for &entity in &cache.stack {
+        let mut current = Some(entity);
+        while let Some(entity) = current.filter(|&entity| cache.ancestry.insert(entity)) {
+            current = parents.get(entity).ok().map(|(_, parent)| parent.parent());
+            hierarchy.insert(entity, current);
+        }
+    }
+    let groups = build_filter_groups_from_parents(&stack.uinodes, &cache.effects, &hierarchy);
+    if extracted.groups != groups { extracted.groups = groups; }
 }
 
 #[derive(SystemParam)]
@@ -261,6 +283,15 @@ pub(crate) struct FilterPaint<'w> {
 }
 
 impl FilterPaint<'_> {
+    /// True when the queued paint has no image dependencies beyond its geometry and color.
+    pub(crate) fn is_untextured_rect(&self, main: MainEntity, render: Entity) -> bool {
+        self.nodes.as_ref().and_then(|nodes| nodes.uinodes.get(&main))
+            .and_then(|(_, items)| items.get(&render)).is_some_and(|item| {
+                item.image == AssetId::default()
+                    && matches!(item.item, ExtractedUiItem::Node { node_type: crate::NodeType::Rect, .. })
+            })
+    }
+
     /// Bounds of one queued draw, in camera-local physical pixels. Unknown draws return `None`.
     pub(crate) fn bounds(&self, main: MainEntity, render: Entity) -> Option<Rect> {
         if let Some(item) = self.nodes.as_ref().and_then(|nodes| nodes.uinodes.get(&main)).and_then(|(_, items)| items.get(&render)) {
@@ -499,13 +530,27 @@ mod tests {
         ];
 
         let groups = build_filter_groups(&[sibling, root, child], &nodes);
-
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].root, root);
         assert_eq!(groups[0].members, vec![root, child]);
         assert_eq!(groups[0].operations, vec![shadow()]);
         assert_eq!(groups[0].scale_factor, 1.0);
         assert_eq!(groups[0].clip, None);
+    }
+
+    #[test]
+    fn unchanged_effects_and_hierarchy_reuse_groups() {
+        let root = Entity::from_raw_u32(8).unwrap();
+        let child = Entity::from_raw_u32(9).unwrap();
+        let effect = test_node(root, None, vec![shadow()]);
+        let stack = vec![root, child];
+        let mut cache = FilterExtractionCache { stack: stack.clone(), effects: vec![effect.clone()],
+            next_effects: vec![effect], ..Default::default() };
+        assert!(cache.reusable(&stack, false));
+        assert!(!cache.reusable(&stack, true));
+        assert!(!cache.reusable(&[child, root], false));
+        cache.next_effects[0].scale_factor = 2.0;
+        assert!(!cache.reusable(&stack, false));
     }
 
     #[test]

@@ -353,12 +353,13 @@ fn centered_contain_mask_composites_alpha_without_tinting_or_repeating() {
         &|_| Some(mask_size), &|_| None);
     let pass = &tasks.image_masks[&0];
     assert_eq!(pass.scissor, [1, 1, 3, 3]);
-    let source = texture(&device, format, size);
+    let capture_size = UVec2::splat(3);
+    let source = texture(&device, format, capture_size);
     let mask = texture(&device, format, mask_size);
     let destination = texture(&device, format, size);
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     const RED: [u8; 4] = [255, 0, 0, 255];
-    upload(&queue, &source, &RED.repeat(size.element_product() as usize));
+    upload(&queue, &source, &RED.repeat(capture_size.element_product() as usize));
     upload(&queue, &mask, &[0, 255, 0, 0, 0, 255, 0, 128, 0, 255, 0, 255]);
     upload(&queue, &destination, &BLUE.repeat(size.element_product() as usize));
     let source_view = source.create_view(&Default::default());
@@ -366,7 +367,7 @@ fn centered_contain_mask_composites_alpha_without_tinting_or_repeating() {
     let destination_view = destination.create_view(&Default::default());
     let mut encoder = device.create_command_encoder(&Default::default());
     draw(&device, &mut encoder, &layout, &pipeline, [&source_view, &mask_view, &source_view],
-        &destination_view, size, &pass.params, Some(pass.scissor), None);
+        &destination_view, size, &pass.params.with_capture_origin(1, 1), Some(pass.scissor), None);
     let row_bytes = u64::from(size.x) * 4;
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("mask regression readback"), size: row_bytes * u64::from(size.y),
