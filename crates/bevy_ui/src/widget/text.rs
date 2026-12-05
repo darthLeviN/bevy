@@ -1,6 +1,6 @@
 use crate::{
     ComputedNode, ComputedUiRenderTargetInfo, ContentSize, FixedMeasure, Measure, MeasureArgs,
-    Node, NodeMeasure, UiGlobalTransform,
+    Node, NodeMeasure, OverflowAxis, UiGlobalTransform,
 };
 use bevy_asset::Assets;
 use bevy_color::Color;
@@ -42,6 +42,7 @@ pub struct TextNodeFlags {
     /// measure from [`ContentSize`] into Taffy's node context.
     no_wrap_measure: Option<Vec2>,
     raster_transform: Option<(Mat2, Vec2)>,
+    ellipsis: bool,
 }
 
 impl Default for TextNodeFlags {
@@ -51,6 +52,7 @@ impl Default for TextNodeFlags {
             needs_recompute: true,
             no_wrap_measure: None,
             raster_transform: None,
+            ellipsis: false,
         }
     }
 }
@@ -78,6 +80,17 @@ pub struct SubpixelText {
     /// Apply scale and rotation to outlines before rasterization. Enable only
     /// for static transforms: each distinct matrix creates new atlas entries.
     pub rasterize_transforms: bool,
+}
+
+/// Presentation of horizontally clipped, non-wrapping UI text.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Reflect)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub enum TextOverflow {
+    /// Clip glyphs against the node's overflow bounds.
+    #[default]
+    Clip,
+    /// Show an ellipsis on a single line instead of painting the clipped suffix.
+    Ellipsis,
 }
 
 /// The top-level UI text component.
@@ -404,9 +417,18 @@ pub fn text_system(
     mut textures: ResMut<Assets<Image>>,
     mut font_atlas_set: ResMut<FontAtlasSet>,
     mut text_pipeline: ResMut<TextPipeline>,
+    fonts: Res<Assets<Font>>,
+    mut font_cx: ResMut<FontCx>,
+    mut layout_cx: ResMut<LayoutCx>,
+    rem_size: Res<RemSize>,
+    mut text_reader: TextUiReader,
     mut text_query: Query<(
+        Entity,
         Ref<ComputedNode>,
+        &Node,
+        &ComputedUiRenderTargetInfo,
         &TextLayout,
+        Option<&TextOverflow>,
         &mut TextLayoutInfo,
         &mut TextNodeFlags,
         &mut ComputedTextBlock,
@@ -416,9 +438,12 @@ pub fn text_system(
     )>,
     mut scale_cx: ResMut<ScaleCx>,
 ) {
-    for (node, block, mut text_layout_info, mut text_flags, mut computed, hinting, transform, subpixel) in
-        &mut text_query
+    for (entity, node, style, target, block, overflow, mut text_layout_info, mut text_flags,
+        mut computed, hinting, transform, subpixel) in &mut text_query
     {
+        let ellipsis = overflow == Some(&TextOverflow::Ellipsis)
+            && block.linebreak == LineBreak::NoWrap
+            && matches!(style.overflow.x, OverflowAxis::Clip | OverflowAxis::Hidden);
         let raster = subpixel.and_then(|settings| {
             let matrix = transform.matrix2;
             let origin = transform.transform_point2(node.content_box().min);
@@ -430,6 +455,7 @@ pub fn text_system(
             || text_flags.needs_recompute
             || hinting.is_changed()
             || text_flags.raster_transform != raster
+            || text_flags.ellipsis != ellipsis
         {
             // Skip the text node if it is waiting for a new measure func
             if text_flags.needs_measure_fn {
@@ -444,17 +470,28 @@ pub fn text_system(
                 TextBounds::new(content_box_size.x, content_box_size.y)
             };
 
-            match text_pipeline.update_text_layout_with_raster_transform(
-                &mut text_layout_info,
-                &mut font_atlas_set,
-                &mut textures,
-                &mut computed,
-                &mut scale_cx,
-                physical_node_size,
-                block.justify,
-                *hinting,
-                raster,
-            ) {
+            let display = if ellipsis && computed.buffer().full_width() > node.content_box().width() {
+                text_pipeline.single_line_ellipsis(
+                    &computed, node.content_box().width(), &fonts, text_reader.iter(entity),
+                    &mut font_cx, &mut layout_cx, target.logical_size(), *rem_size,
+                )
+            } else {
+                Ok(None)
+            };
+            let result = display.and_then(|mut display| {
+                let bounds = if display.is_some() {
+                    TextBounds::new(node.content_box().width(), node.content_box().height())
+                } else {
+                    physical_node_size
+                };
+                text_pipeline.update_text_layout_with_raster_transform(
+                    &mut text_layout_info, &mut font_atlas_set, &mut textures,
+                    display.as_mut().unwrap_or(&mut computed), &mut scale_cx, bounds,
+                    block.justify, *hinting, raster,
+                )
+            });
+            text_flags.ellipsis = ellipsis;
+            match result {
                 Err(
                     TextError::NoSuchFont
                     | TextError::NoSuchFontFamily(_)

@@ -9,7 +9,7 @@
 //!   45f564689fd99af851e5efbcfed447a56c8297fa8123f4558ed4e9d4e98ad749
 //! The two golden rows encode the decoded PNG pixels, not a CPU blur.
 
-use super::{Params, Slot, Step, Tasks};
+use super::{Params, Slot, Step, Tasks, FULLSCREEN};
 use crate::{ExtractedUiFilters, UiFilterGroup};
 use bevy_color::Color;
 use bevy_ecs::entity::Entity;
@@ -54,6 +54,7 @@ fn pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("drop-shadow regression pipeline"),
@@ -62,7 +63,11 @@ fn pipeline(
             module: shader,
             entry_point: Some("vertex"),
             compilation_options: Default::default(),
-            buffers: &[],
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 8,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+            })],
         },
         primitive: Default::default(),
         depth_stencil: None,
@@ -73,7 +78,7 @@ fn pipeline(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: None,
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -91,24 +96,32 @@ fn draw(
     target: &wgpu::TextureView,
     size: UVec2,
     params: &Params,
+    scissor: Option<[u32; 4]>,
+    clip: Option<&[[f32; 2]]>,
 ) {
-
-    let mut bytes = encase::UniformBuffer::new(Vec::new());
-    bytes.write(params).expect("serialize production Params");
-    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("drop-shadow regression uniform"),
-        contents: &bytes.into_inner(),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("drop-shadow regression bindings"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(inputs[0]) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(inputs[1]) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(inputs[2]) },
-            wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
-        ],
+    let bind = |params: &Params| {
+        let mut bytes = encase::UniformBuffer::new(Vec::new());
+        bytes.write(params).expect("serialize production Params");
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("drop-shadow regression uniform"),
+            contents: &bytes.into_inner(),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("drop-shadow regression bindings"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(inputs[0]) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(inputs[1]) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(inputs[2]) },
+                wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
+            ],
+        })
+    };
+    let vertices = |points: &[[f32; 2]]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("effect regression vertices"),
+        contents: bytemuck::cast_slice(points),
+        usage: wgpu::BufferUsages::VERTEX,
     });
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("drop-shadow regression pass"),
@@ -117,7 +130,7 @@ fn draw(
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                load: if scissor.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
                 store: wgpu::StoreOp::Store,
             },
         })],
@@ -127,14 +140,23 @@ fn draw(
         multiview_mask: None,
     });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &bind_group, &[]);
+
     pass.set_viewport(0.0, 0.0, size.x as f32, size.y as f32, 0.0, 1.0);
-    pass.draw(0..3, 0..1);
+    if let Some([x, y, width, height]) = scissor {
+        pass.set_scissor_rect(x, y, width, height);
+    }
+    if clip.is_some() && scissor.is_none() {
+        pass.set_bind_group(0, &bind(&Params::copy_backdrop()), &[]);
+        pass.set_vertex_buffer(0, vertices(&FULLSCREEN).slice(..));
+        pass.draw(0..3, 0..1);
+    }
+    let points = clip.unwrap_or(&FULLSCREEN);
+    pass.set_bind_group(0, &bind(params), &[]);
+    pass.set_vertex_buffer(0, vertices(points).slice(..));
+    pass.draw(0..points.len() as u32, 0..1);
 }
 
-#[test]
-#[ignore = "requires a real wgpu adapter"]
-fn css_drop_shadow_matches_wrench_right_edge_rgba() {
+fn effect_fixture() -> (wgpu::Device, wgpu::Queue, wgpu::ShaderModule, wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         flags: Default::default(),
@@ -143,10 +165,10 @@ fn css_drop_shadow_matches_wrench_right_edge_rgba() {
         backend_options: Default::default(),
     });
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .expect("a real wgpu adapter is required for the drop-shadow regression");
+        .expect("a real wgpu adapter is required for the UI effect regression");
     assert_ne!(adapter.get_info().backend, wgpu::Backend::Noop);
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-        .expect("create drop-shadow regression device");
+        .expect("create UI effect regression device");
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("production ui_filter.wgsl"),
         source: wgpu::ShaderSource::Wgsl(include_str!("ui_filter.wgsl").into()),
@@ -185,8 +207,15 @@ fn css_drop_shadow_matches_wrench_right_edge_rgba() {
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let mask_pipeline = pipeline(&device, &pipeline_layout, &shader, wgpu::TextureFormat::Rgba8Unorm);
-    let final_pipeline = pipeline(&device, &pipeline_layout, &shader, wgpu::TextureFormat::Rgba8UnormSrgb);
+    (device, queue, shader, layout, pipeline_layout)
+}
+
+#[test]
+#[ignore = "requires a real wgpu adapter"]
+fn css_drop_shadow_matches_wrench_right_edge_rgba() {
+    let (device, queue, shader, layout, pipeline_layout) = effect_fixture();
+    let mask_pipeline = pipeline(&device, &pipeline_layout, &shader, wgpu::TextureFormat::Rgba8Unorm, None);
+    let final_pipeline = pipeline(&device, &pipeline_layout, &shader, wgpu::TextureFormat::Rgba8UnormSrgb, None);
 
     let fractional = [138, 158, 176, 193, 208, 220, 230, 238, 244, 248, 251, 253, 254];
     let viewport_edge = [
@@ -196,12 +225,12 @@ fn css_drop_shadow_matches_wrench_right_edge_rgba() {
         243, 244, 245, 246, 247, 248, 249,
     ];
     let mut mismatches = Vec::new();
-    for (name, size, rect_min, rect_max, color, bg, blur_radius, offset, row, expected) in [
-        ("Wrench fractional", UVec2::new(138, 147), 20, 120, [0, 0, 0, 255], 255, 5.01, Vec2::ZERO, 70,
+    for (name, size, rect_min, rect_max, color, bg, blur_radius, offset, row, opacity, expected) in [
+        ("Wrench fractional", UVec2::new(138, 147), 20, 120, [0, 0, 0, 255], 255, 5.01, Vec2::ZERO, 70, None,
             std::iter::once([0, 0, 0, 255])
                 .chain(fractional.iter().map(|&v| [255, v, v, 255]))
                 .chain(std::iter::repeat_n([255, 255, 255, 255], 5)).collect::<Vec<_>>()),
-        ("Wrench viewport-edge", UVec2::splat(400), 10, 266, [0, 255, 0, 255], 255, 20.0, Vec2::splat(10.0), 138,
+        ("Wrench viewport-edge", UVec2::splat(400), 10, 266, [0, 255, 0, 255], 255, 20.0, Vec2::splat(10.0), 138, None,
             std::iter::once([0, 255, 0, 255])
                 .chain(viewport_edge.iter().map(|&v| [255, v, v, 255]))
                 .chain([(250, 2), (251, 2), (252, 2), (253, 2), (254, 12), (255, 64)]
@@ -210,20 +239,23 @@ fn css_drop_shadow_matches_wrench_right_edge_rgba() {
         // Separate compositing contract, not a Mozilla PNG: alpha 160 black over
         // alpha 160 red over gray 125. Green/blue go 125 -> 47 -> 18. Flattening
         // the two draws onto transparent first incorrectly gives 17.
-        ("translucent source", UVec2::new(122, 147), 20, 120, [0, 0, 0, 160], 125, 0.0, Vec2::X, 70,
+        ("translucent source", UVec2::new(122, 147), 20, 120, [0, 0, 0, 160], 125, 0.0, Vec2::X, 70, None,
             vec![[77, 18, 18, 255], [207, 47, 47, 255], [125, 125, 125, 255]]),
+        // The source represents the already-composed overlapping subtree.
+        ("group opacity", UVec2::new(121, 147), 20, 120, [0, 0, 0, 255], 125, 0.0, Vec2::ZERO, 70, Some(0.5),
+            vec![[62, 62, 62, 255], [125, 125, 125, 255]]),
     ] {
         let start = rect_max - 1;
         assert_eq!(expected.len(), (size.x - start) as usize);
         let root = Entity::from_raw_u32(1).unwrap();
         let filters = ExtractedUiFilters { groups: vec![UiFilterGroup {
-            root, members: vec![root], scale_factor: 1.0, clip: None,
-            operations: vec![UiFilterOperation::DropShadow { offset, blur_radius, color: Color::srgb(1.0, 0.0, 0.0) }],
+            root, members: vec![root], scale_factor: 1.0, clip: None, mask: None,
+            operations: vec![opacity.map_or(UiFilterOperation::DropShadow { offset, blur_radius, color: Color::srgb(1.0, 0.0, 0.0) }, UiFilterOperation::Opacity)],
         }] };
         let bounds = Rect::from_corners(Vec2::splat(rect_min as f32), Vec2::splat(rect_max as f32));
         let mut tasks = Tasks::default();
         tasks.prepare_group(0, &[Step::Draw(0..1)], &filters, size, Rect::from_corners(Vec2::ZERO, size.as_vec2()),
-            None, &|_| Some(bounds));
+            None, &|_| None, &|_| Some(bounds));
         let source = texture(&device, wgpu::TextureFormat::Rgba8UnormSrgb, size);
         let mask_size = tasks.mask_size.max(UVec2::ONE);
         let mask0 = texture(&device, wgpu::TextureFormat::Rgba8Unorm, mask_size);
@@ -258,7 +290,7 @@ fn css_drop_shadow_matches_wrench_right_edge_rgba() {
         for pass in &tasks.groups[&0][0] {
             let pipeline = if pass.target == Slot::Destination { &final_pipeline } else { &mask_pipeline };
             draw(&device, &mut encoder, &layout, pipeline, [view(pass.source), view(pass.secondary), &backdrop_view],
-                view(pass.target), pass.size, &pass.params);
+                view(pass.target), pass.size, &pass.params, None, None);
         }
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("drop-shadow regression readback"),
@@ -290,4 +322,148 @@ fn css_drop_shadow_matches_wrench_right_edge_rgba() {
         readback.unmap();
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+#[ignore = "requires a real wgpu adapter"]
+fn centered_contain_mask_composites_alpha_without_tinting_or_repeating() {
+    use crate::ui_filter::ExtractedUiMask;
+    use bevy_math::Affine2;
+    use bevy_ui::{BackgroundRepeat, UiMaskSize};
+
+    let (device, queue, shader, layout, pipeline_layout) = effect_fixture();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let pipeline = pipeline(&device, &pipeline_layout, &shader, format,
+        Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+    let size = UVec2::new(6, 4);
+    let mask_size = UVec2::new(3, 1);
+    let viewport = Rect::new(1.0, 1.0, 6.0, 4.0);
+    let root = Entity::from_raw_u32(1).unwrap();
+    let filters = ExtractedUiFilters { groups: vec![UiFilterGroup {
+        root, members: vec![root], scale_factor: 1.0, clip: None, operations: Vec::new(),
+        mask: Some(ExtractedUiMask {
+            image: Default::default(), transform: Affine2::from_translation(Vec2::splat(1.5)),
+            box_size: Vec2::splat(3.0), position: Vec2::splat(0.5),
+            size: UiMaskSize::Contain, repeat: BackgroundRepeat::NoRepeat,
+        }),
+    }] };
+    let mut tasks = Tasks::default();
+    tasks.prepare_group(0, &[Step::Draw(0..1)], &filters, size, viewport, None,
+        &|_| Some(mask_size), &|_| None);
+    let pass = &tasks.image_masks[&0];
+    assert_eq!(pass.scissor, [1, 1, 3, 3]);
+    let source = texture(&device, format, size);
+    let mask = texture(&device, format, mask_size);
+    let destination = texture(&device, format, size);
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    upload(&queue, &source, &RED.repeat(size.element_product() as usize));
+    upload(&queue, &mask, &[0, 255, 0, 0, 0, 255, 0, 128, 0, 255, 0, 255]);
+    upload(&queue, &destination, &BLUE.repeat(size.element_product() as usize));
+    let source_view = source.create_view(&Default::default());
+    let mask_view = mask.create_view(&Default::default());
+    let destination_view = destination.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    draw(&device, &mut encoder, &layout, &pipeline, [&source_view, &mask_view, &source_view],
+        &destination_view, size, &pass.params, Some(pass.scissor), None);
+    let row_bytes = u64::from(size.x) * 4;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("mask regression readback"), size: row_bytes * u64::from(size.y),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    });
+    for y in 0..size.y {
+        encoder.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo {
+            texture: &destination, mip_level: 0, origin: wgpu::Origin3d { x: 0, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        }, wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout {
+            offset: row_bytes * u64::from(y), ..Default::default()
+        } }, wgpu::Extent3d { width: size.x, height: 1, depth_or_array_layers: 1 });
+    }
+    queue.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    let (sender, receiver) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| { sender.send(result).unwrap(); });
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    receiver.recv().unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    let mut expected = [BLUE; 24];
+    expected[2 * 6 + 2] = [128, 0, 127, 255];
+    expected[2 * 6 + 3] = RED;
+    assert_eq!(&*mapped, expected.as_flattened());
+}
+
+#[test]
+#[ignore = "requires a real wgpu adapter"]
+fn composite_respects_rotated_and_polygon_ancestor_clips() {
+    use crate::ui_filter::ExtractedUiMask;
+    use bevy_math::{Affine2, Mat2};
+    use bevy_ui::{BackgroundRepeat, CalculatedClip, UiMaskSize};
+
+    let (device, queue, shader, layout, pipeline_layout) = effect_fixture();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let size = UVec2::splat(8);
+    let viewport = Rect::new(1.0, 1.0, 8.0, 8.0);
+    let root = Entity::from_raw_u32(1).unwrap();
+    let mut clip = CalculatedClip::default();
+    clip.push_rect(Rect::new(-2.0, -2.0, 2.0, 2.0), Affine2::from_mat2_translation(
+        Mat2::from_angle(core::f32::consts::FRAC_PI_4), Vec2::ZERO,
+    ) * Affine2::from_translation(Vec2::splat(-3.0)));
+    clip.push_polygon(vec![[Vec2::ZERO, Vec2::new(3.25, 0.0), Vec2::new(3.25, 7.0)]]);
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    let source = texture(&device, format, size);
+    let backdrop = texture(&device, format, size);
+    let mask_image = texture(&device, format, UVec2::ONE);
+    upload(&queue, &source, &RED.repeat(64));
+    upload(&queue, &backdrop, &BLUE.repeat(64));
+    upload(&queue, &mask_image, &[255; 4]);
+    let source_view = source.create_view(&Default::default());
+    let backdrop_view = backdrop.create_view(&Default::default());
+    let mask_view = mask_image.create_view(&Default::default());
+
+    for masked in [false, true] {
+        let filters = ExtractedUiFilters { groups: vec![UiFilterGroup {
+            root, members: vec![root], scale_factor: 1.0, clip: Some(clip.clone()),
+            operations: if masked { vec![] } else { vec![UiFilterOperation::Opacity(1.0)] },
+            mask: masked.then_some(ExtractedUiMask {
+                image: Default::default(), transform: Affine2::from_translation(Vec2::splat(3.5)),
+                box_size: Vec2::splat(7.0), position: Vec2::splat(0.5),
+                size: UiMaskSize::Contain, repeat: BackgroundRepeat::NoRepeat,
+            }),
+        }] };
+        let mut tasks = Tasks::default();
+        tasks.prepare_group(0, &[Step::Draw(0..1)], &filters, size, viewport, None, &|_| Some(UVec2::ONE), &|_| None);
+        let (params, scissor) = if masked {
+            let pass = &tasks.image_masks[&0];
+            (&pass.params, Some(pass.scissor))
+        } else {
+            (&tasks.groups[&0][0][0].params, None)
+        };
+        let pipeline = pipeline(&device, &pipeline_layout, &shader, format,
+            masked.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let target = texture(&device, format, size);
+        if masked { upload(&queue, &target, &BLUE.repeat(64)); }
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        draw(&device, &mut encoder, &layout, &pipeline, [&source_view, &mask_view, &backdrop_view],
+            &view, size, params, scissor, Some(&tasks.clips[&0]));
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("composite clip regression readback"), size: 32,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo {
+            texture: &target, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 2, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        }, wgpu::TexelCopyBufferInfo { buffer: &readback, layout: Default::default() },
+            wgpu::Extent3d { width: 8, height: 1, depth_or_array_layers: 1 });
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (sender, receiver) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| { sender.send(result).unwrap(); });
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        receiver.recv().unwrap().unwrap();
+        let mut expected = [BLUE; 8];
+        expected[3] = RED;
+        assert_eq!(&*slice.get_mapped_range().unwrap(), expected.as_flattened(), "masked={masked}");
+    }
 }

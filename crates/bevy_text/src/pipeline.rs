@@ -22,7 +22,7 @@ use crate::{
     parley_context::{FontCx, LayoutCx, ScaleCx},
     ComputedTextBlock, Font, FontAtlasKey, FontAtlasSet, FontHinting, FontSmoothing, FontSource,
     Justify, LetterSpacing, LineBreak, LineHeight, PositionedGlyph, TextBounds, TextEntity,
-    TextFont, TextLayout,
+    TextFont, TextLayout, TextTransform,
 };
 use crate::{RemSize, TextBrush};
 
@@ -31,6 +31,7 @@ struct TextSectionView<'a> {
     entity: Entity,
     text_item: TextElement<'a>,
     logical_font_size: f32,
+    shaped_len: usize,
 }
 
 /// The `TextPipeline` is used to layout and render text blocks (see `Text`/`Text2d`).
@@ -159,6 +160,7 @@ impl TextPipeline {
                             index,
                             text_item: item,
                             logical_font_size,
+                            shaped_len: 0,
                         });
                     }
                     TextElement::Box(_inline_box) => {
@@ -173,18 +175,29 @@ impl TextPipeline {
                             index,
                             text_item: item,
                             logical_font_size: 0.,
+                            shaped_len: 0,
                         });
                     }
                 }
             }
 
             self.text_buffer.clear();
-            for section in &sections {
+            let has_transform = sections.iter().any(|section| {
+                matches!(section.text_item, TextElement::Text { font, .. } if font.text_transform != TextTransform::None)
+            });
+            let mut word_started = false;
+            for section in &mut sections {
                 match section.text_item {
-                    TextElement::Text { text, .. } => {
-                        self.text_buffer.push_str(text);
+                    TextElement::Text { text, font, .. } => {
+                        let start = self.text_buffer.len();
+                        if has_transform {
+                            font.text_transform.append(text, &mut self.text_buffer, &mut word_started);
+                        } else {
+                            self.text_buffer.push_str(text);
+                        }
+                        section.shaped_len = self.text_buffer.len() - start;
                     }
-                    TextElement::Box(_inline_box) => {}
+                    TextElement::Box(_) => word_started = false,
                 }
             }
 
@@ -214,13 +227,13 @@ impl TextPipeline {
             for section in sections.drain(..) {
                 match section.text_item {
                     TextElement::Text {
-                        text,
+                        text: _,
                         font: text_font,
                         color: _,
                         line_height,
                         letter_spacing,
                     } => {
-                        let end = start + text.len();
+                        let end = start + section.shaped_len;
                         let range = start..end;
                         start = end;
 
@@ -228,7 +241,7 @@ impl TextPipeline {
                             continue;
                         }
 
-                        let resolved_family = text_font.font.resolve_font_family(fonts)?;
+                        let resolved_family = text_font.font.resolve_font_family_for(fonts, text_font.style, text_font.weight)?;
 
                         builder.push(StyleProperty::FontFamily(resolved_family), range.clone());
                         builder.push(
@@ -244,7 +257,9 @@ impl TextPipeline {
                         );
                         builder.push(StyleProperty::LineHeight(line_height.eval()), range.clone());
                         builder.push(
-                            StyleProperty::LetterSpacing(letter_spacing.eval(base_rem_size)),
+                            StyleProperty::LetterSpacing(
+                                letter_spacing.eval(base_rem_size, section.logical_font_size),
+                            ),
                             range.clone(),
                         );
                         builder.push(
@@ -293,6 +308,122 @@ impl TextPipeline {
             .collect();
 
         result
+    }
+
+    /// Shapes a display-only ellipsis for a non-wrapping, single-line text block.
+    /// The original shaped block remains available to measure the complete text.
+    pub fn single_line_ellipsis<'a>(
+        &mut self,
+        source: &ComputedTextBlock,
+        width: f32,
+        fonts: &Assets<Font>,
+        spans: impl Iterator<Item = (Entity, usize, TextElement<'a>)>,
+        font_cx: &mut FontCx,
+        layout_cx: &mut LayoutCx,
+        logical_viewport_size: Vec2,
+        rem_size: RemSize,
+    ) -> Result<Option<ComputedTextBlock>, TextError> {
+        let layout = source.buffer();
+        if layout.full_width() <= width || layout.lines().count() != 1 {
+            return Ok(None);
+        }
+        let spans: Vec<_> = spans.collect();
+        if spans.iter().any(|(_, _, item)| matches!(item, TextElement::Box(_))) {
+            return Ok(None);
+        }
+        let mut word_started = false;
+        let transformed = spans.iter().any(|(_, _, item)| {
+            matches!(item, TextElement::Text { font, .. } if font.text_transform != TextTransform::None)
+        }).then(|| spans.iter().map(|(_, _, item)| {
+            let TextElement::Text { text, font, .. } = item else { unreachable!() };
+            let mut display = String::new();
+            if font.font_size.eval(logical_viewport_size, rem_size) > 0.0 {
+                font.text_transform.append(text, &mut display, &mut word_started);
+            }
+            let mut font = (*font).clone();
+            font.text_transform = TextTransform::None;
+            (display, font)
+        }).collect::<Vec<_>>());
+        let spans = if let Some(transformed) = &transformed {
+            spans.iter().zip(transformed).map(|((entity, depth, item), (text, font))| {
+                let TextElement::Text { color, line_height, letter_spacing, .. } = item else { unreachable!() };
+                (*entity, *depth, TextElement::Text {
+                    text, font, color: *color, line_height: *line_height, letter_spacing: *letter_spacing,
+                })
+            }).collect()
+        } else {
+            spans
+        };
+        let source_len: usize = spans.iter().map(|(_, _, item)| match item {
+            TextElement::Text { text, font, .. }
+                if font.font_size.eval(logical_viewport_size, rem_size) > 0.0 => text.len(),
+            _ => 0,
+        }).sum();
+        let mut ends = vec![0];
+        for item in layout.lines().next().unwrap().items() {
+            if let PositionedLayoutItem::GlyphRun(run) = item {
+                ends.extend(run.run().visual_clusters().filter_map(|cluster| {
+                    let end = cluster.text_range().end;
+                    (end < source_len).then_some(end)
+                }));
+            }
+        }
+        ends.sort_unstable();
+        ends.dedup();
+
+        let mut shape = |mut remaining, output: &mut ComputedTextBlock| {
+            let mut marker_span = None;
+            let mut marker = String::new();
+            for (index, (_, _, item)) in spans.iter().enumerate() {
+                let TextElement::Text { text, font, .. } = item else { unreachable!() };
+                if text.is_empty() || font.font_size.eval(logical_viewport_size, rem_size) <= 0.0 {
+                    continue;
+                }
+                if remaining <= text.len() {
+                    let Some(prefix) = text.get(..remaining) else { return Ok(false) };
+                    marker.push_str(prefix);
+                    marker.push('…');
+                    marker_span = Some(index);
+                    break;
+                }
+                remaining -= text.len();
+            }
+            let Some(marker_span) = marker_span else { return Ok(false) };
+            let display = spans.iter().enumerate().map(|(index, (entity, depth, item))| {
+                let TextElement::Text { text, font, color, line_height, letter_spacing } = item else {
+                    unreachable!()
+                };
+                let text = match index.cmp(&marker_span) {
+                    core::cmp::Ordering::Less => *text,
+                    core::cmp::Ordering::Equal => marker.as_str(),
+                    core::cmp::Ordering::Greater => "",
+                };
+                (*entity, *depth, TextElement::Text {
+                    text, font, color: *color, line_height: *line_height,
+                    letter_spacing: *letter_spacing,
+                })
+            });
+            self.update_buffer(fonts, display, LineBreak::NoWrap, Justify::Left,
+                TextBounds::UNBOUNDED, layout.scale(), output, font_cx, layout_cx,
+                logical_viewport_size, rem_size)?;
+            Ok(true)
+        };
+        let mut best = ComputedTextBlock::default();
+        if !shape(0, &mut best)? {
+            return Ok(None);
+        }
+        let mut candidate = ComputedTextBlock::default();
+        let (mut low, mut high) = (1, ends.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if shape(ends[mid], &mut candidate)? && candidate.buffer().full_width() <= width {
+                core::mem::swap(&mut best, &mut candidate);
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Ok(Some(best))
     }
 
     /// Queues text for measurement.

@@ -641,6 +641,7 @@ mod tests {
                         (basis * 0.85).min(360. * cx.scale_factor)
                     })),
                     height: None,
+                    ..default()
                 },
                 ChildOf(parent),
             ))

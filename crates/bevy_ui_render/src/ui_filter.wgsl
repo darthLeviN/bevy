@@ -12,6 +12,10 @@ struct Params {
     mode: u32,
     source_space: u32,
     backdrop_space: u32,
+    mask_local_x: vec3<f32>,
+    mask_local_y: vec3<f32>,
+    mask_box_size: vec2<f32>,
+    mask_repeat: u32,
 };
 
 @group(0) @binding(0) var source_texture: texture_2d<f32>;
@@ -20,9 +24,8 @@ struct Params {
 @group(0) @binding(3) var<uniform> params: Params;
 
 @vertex
-fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+fn vertex(@location(0) position: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(position, 0.0, 1.0);
 }
 
 // Wrench's headless WebRender reference uses llvmpipe. Its RGBA8 texture
@@ -138,6 +141,31 @@ fn over(fg: vec4<u32>, bg: vec4<u32>) -> vec4<u32> {
     return min(fg + ((product + (product >> vec4(8u)) + vec4(128u)) >> vec4(8u)), vec4(255u));
 }
 
+fn mask_texel(pixel: vec2<i32>, size: vec2<i32>) -> f32 {
+    let wrapped = (pixel + size) % size;
+    let repeats = vec2((params.mask_repeat & 1u) != 0u, (params.mask_repeat & 2u) != 0u);
+    let address = select(clamp(pixel, vec2(0), size - 1), wrapped, repeats);
+    return textureLoad(secondary_texture, address, 0).a;
+}
+
+fn image_mask_alpha(p: vec2<f32>) -> f32 {
+    let position = vec3(p, 1.0);
+    let local = vec2(dot(params.mask_local_x, position), dot(params.mask_local_y, position));
+    if any(local < vec2(0.0)) || any(local >= params.mask_box_size) { return 0.0; }
+    let tile = (local - params.origin) * params.scale;
+    if ((params.mask_repeat & 1u) == 0u && (tile.x < 0.0 || tile.x >= 1.0))
+        || ((params.mask_repeat & 2u) == 0u && (tile.y < 0.0 || tile.y >= 1.0)) {
+        return 0.0;
+    }
+    let size = vec2<i32>(textureDimensions(secondary_texture));
+    let texel = fract(tile) * vec2<f32>(size) - 0.5;
+    let i = vec2<i32>(floor(texel));
+    let t = fract(texel);
+    let top = mix(mask_texel(i, size), mask_texel(i + vec2(1, 0), size), t.x);
+    let bottom = mix(mask_texel(i + vec2(0, 1), size), mask_texel(i + vec2(1, 1), size), t.x);
+    return mix(top, bottom, t.y);
+}
+
 @fragment
 fn fragment(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let p = frag.xy;
@@ -148,13 +176,30 @@ fn fragment(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4(blur(p));
     }
     let pixel = vec2<i32>(p);
-    let on_backdrop = params.mode == 3u;
+    if params.mode == 7u {
+        return textureLoad(backdrop_texture, pixel, 0);
+    }
+    if params.mode == 6u {
+        if any(p < params.output_clip.xy) || any(p >= params.output_clip.zw) { return vec4(0.0); }
+        let source = textureLoad(source_texture, pixel, 0);
+        let paint = select(source, from_css(source, params.backdrop_space), params.source_space == 1u);
+        return paint * image_mask_alpha(p);
+    }
+    let on_backdrop = params.mode == 3u || params.mode == 5u;
     var backdrop = vec4(0.0);
     if on_backdrop {
         backdrop = textureLoad(backdrop_texture, pixel, 0);
         if any(p < params.output_clip.xy) || any(p >= params.output_clip.zw) { return backdrop; }
     }
     let source = textureLoad(source_texture, pixel, 0);
+    if params.mode == 4u || params.mode == 5u {
+        let fg = bytes(to_css(source, params.source_space) * params.color.a);
+        if on_backdrop {
+            let bg = bytes(to_css(backdrop, params.backdrop_space));
+            return from_css(vec4<f32>(over(fg, bg)) / 255.0, params.backdrop_space);
+        }
+        return vec4<f32>(fg) / 255.0;
+    }
     if source.a == 1.0 {
         if on_backdrop && params.source_space == params.backdrop_space { return source; }
         let fg = to_css(source, params.source_space);

@@ -5,7 +5,7 @@ use core::{
 };
 
 use super::shader_flags::BORDER_ALL;
-use crate::clipping::clip_polygon;
+use crate::clipping::ClipMesh;
 use crate::*;
 use bevy_asset::*;
 use bevy_color::{ColorToComponents, Hsla, Hsva, LinearRgba, Okhsla, Oklaba, Oklcha, Srgba};
@@ -1185,7 +1185,7 @@ pub fn prepare_gradient(
 
                     flags |= g_flags;
 
-                    let vertices = clip_polygon(
+                    let vertices = ClipMesh::new(
                         gradient.clip.as_ref(),
                         &[
                             (positions[0], (uvs[0], points[0])),
@@ -1198,7 +1198,7 @@ pub fn prepare_gradient(
                     if vertices.is_empty() {
                         continue;
                     }
-                    let segment_index_count = 3 * (vertices.len() as u32 - 2);
+                    let segment_index_count = vertices.index_count();
 
                     let range = 0..gradient.stops.len() - 1;
                     let mut segment_count = 0;
@@ -1234,7 +1234,7 @@ pub fn prepare_gradient(
                         }
 
                         let pixel_steps = local_pixel_steps(gradient.transform);
-                        for &(position, (_, point)) in &vertices {
+                        for &(position, (_, point)) in vertices.vertices() {
                             ui_meta.vertices.push(UiGradientVertex {
                                 position: position.extend(0.).into(),
                                 pixel_steps,
@@ -1263,12 +1263,10 @@ pub fn prepare_gradient(
                             });
                         }
 
-                        for i in 1..vertices.len() as u32 - 1 {
-                            ui_meta.indices.push(indices_index);
-                            ui_meta.indices.push(indices_index + i);
-                            ui_meta.indices.push(indices_index + i + 1);
+                        for index in vertices.indices(indices_index) {
+                            ui_meta.indices.push(index);
                         }
-                        indices_index += vertices.len() as u32;
+                        indices_index += vertices.vertex_count();
                         segment_count += 1;
                     }
 

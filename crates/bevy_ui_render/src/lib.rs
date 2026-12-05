@@ -41,9 +41,9 @@ use bevy_ui::widget::{
     ViewportNode,
 };
 use bevy_ui::{
-    BackgroundColor, BackgroundGradient, BackgroundPaint, BorderColor, BorderGradient, BoxShadow,
+    BackgroundColor, BackgroundGradient, BackgroundPaint, BorderColor, BorderGradient, BoxShadow, InsetBoxShadow,
     CalculatedClip,
-    ComputedNode, ComputedStackIndex, ComputedUiTargetCamera, Display, Node, OuterColor, Outline,
+    ComputedNode, ComputedStackIndex, ComputedUiTargetCamera, Display, Node, OuterColor, Outline, OutlineStyle,
     ResolvedBorderRadius, UiGlobalTransform, UiSystems, UiTriangle, VisualBox,
 };
 
@@ -93,7 +93,7 @@ pub use render_pass::*;
 pub use ui_material_pipeline::*;
 use ui_texture_slice_pipeline::UiTextureSlicerPlugin;
 
-use crate::clipping::clip_polygon;
+use crate::clipping::ClipMesh;
 use crate::shader_flags::INVERT;
 use crate::text::{calculate_text_scroll_clip, extract_preedit_underlines, extract_text_cursor};
 
@@ -124,6 +124,7 @@ pub mod stack_z_offsets {
     pub const BOX_SHADOW: f32 = -0.1;
     pub const BACKGROUND_COLOR: f32 = 0.0;
     pub const GRADIENT: f32 = 0.01;
+    pub const INSET_SHADOW: f32 = 0.015;
     pub const BORDER: f32 = 0.02;
     // Background gradients can reach the outer edge of the border box.
     // Keep them below even translucent solid borders.
@@ -509,11 +510,12 @@ pub fn extract_uinode_changes(
                         Changed<BackgroundGradient>,
                         Changed<BorderGradient>,
                         Changed<BoxShadow>,
+                        Changed<InsetBoxShadow>,
                         Changed<EditableText>,
                         Changed<Underline>,
                         Changed<Strikethrough>,
                     )>,
-                    Or<(Changed<StrikethroughColor>, Changed<UnderlineColor>, Changed<UiTriangle>)>,
+                    Or<(Changed<StrikethroughColor>, Changed<UnderlineColor>, Changed<UiTriangle>, Changed<OutlineStyle>)>,
                 )>,
             ),
         >,
@@ -566,6 +568,7 @@ pub fn extract_uinode_changes(
         mut removed_image_node_size_query,
         mut removed_border_color_query,
         mut removed_outline_query,
+        mut removed_outline_style_query,
         mut removed_viewport_node_query,
         mut removed_computed_text_block_query,
         mut removed_text_color_query,
@@ -575,6 +578,7 @@ pub fn extract_uinode_changes(
         Extract<RemovedComponents<ImageNodeSize>>,
         Extract<RemovedComponents<BorderColor>>,
         Extract<RemovedComponents<Outline>>,
+        Extract<RemovedComponents<OutlineStyle>>,
         Extract<RemovedComponents<ViewportNode>>,
         Extract<RemovedComponents<ComputedTextBlock>>,
         Extract<RemovedComponents<TextColor>>,
@@ -586,6 +590,7 @@ pub fn extract_uinode_changes(
         mut removed_background_gradient_query,
         mut removed_border_gradient_query,
         mut removed_box_shadow_query,
+        mut removed_inset_shadow_query,
         mut removed_editable_text_query,
         mut removed_underline_query,
         mut removed_strikethrough_query,
@@ -595,6 +600,7 @@ pub fn extract_uinode_changes(
         Extract<RemovedComponents<BackgroundGradient>>,
         Extract<RemovedComponents<BorderGradient>>,
         Extract<RemovedComponents<BoxShadow>>,
+        Extract<RemovedComponents<InsetBoxShadow>>,
         Extract<RemovedComponents<EditableText>>,
         Extract<RemovedComponents<Underline>>,
         Extract<RemovedComponents<Strikethrough>>,
@@ -657,6 +663,7 @@ pub fn extract_uinode_changes(
             .chain(removed_image_node_size_query.read())
             .chain(removed_border_color_query.read())
             .chain(removed_outline_query.read())
+            .chain(removed_outline_style_query.read())
             .chain(removed_viewport_node_query.read())
             .chain(removed_computed_text_block_query.read())
             .chain(removed_text_color_query.read())
@@ -666,6 +673,7 @@ pub fn extract_uinode_changes(
             .chain(removed_background_gradient_query.read())
             .chain(removed_border_gradient_query.read())
             .chain(removed_box_shadow_query.read())
+            .chain(removed_inset_shadow_query.read())
             .chain(removed_editable_text_query.read())
             .chain(removed_underline_query.read())
             .chain(removed_strikethrough_query.read())
@@ -1099,6 +1107,28 @@ pub fn extract_uinode_images(
     }
 }
 
+
+fn outline_shader_flags(style: Option<&OutlineStyle>) -> u32 {
+    shader_flags::BORDER_ALL | if style == Some(&OutlineStyle::Dashed) {
+        shader_flags::DASHED_OUTLINE
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod outline_style_tests {
+    use super::{outline_shader_flags, shader_flags};
+    use bevy_ui::OutlineStyle;
+
+    #[test]
+    fn outline_style_selects_dashed_paint() {
+        assert_eq!(outline_shader_flags(None), shader_flags::BORDER_ALL);
+        assert_eq!(outline_shader_flags(Some(&OutlineStyle::Solid)), shader_flags::BORDER_ALL);
+        assert_eq!(outline_shader_flags(Some(&OutlineStyle::Dashed)), shader_flags::BORDER_ALL | shader_flags::DASHED_OUTLINE);
+    }
+}
+
 pub fn extract_uinode_borders(
     mut commands: Commands,
     extracted_uinodes: ResMut<ExtractedUiNodes>,
@@ -1113,6 +1143,7 @@ pub fn extract_uinode_borders(
             Option<&CalculatedClip>,
             &ComputedUiTargetCamera,
             AnyOf<(&BorderColor, &Outline)>,
+            Option<&OutlineStyle>,
             Option<&BackgroundGradient>,
             Option<&BorderGradient>,
             Option<&BackgroundColor>,
@@ -1136,6 +1167,7 @@ pub fn extract_uinode_borders(
         maybe_clip,
         camera,
         (maybe_border_color, maybe_outline),
+        outline_style,
         background_gradient,
         border_gradient,
         background_color,
@@ -1252,7 +1284,7 @@ pub fn extract_uinode_borders(
                             flip_y: false,
                             border: BorderRect::all(computed_node.outline_width()),
                             border_radius: computed_node.outline_radius(),
-                            node_type: NodeType::Border(shader_flags::BORDER_ALL),
+                            node_type: NodeType::Border(outline_shader_flags(outline_style)),
                         },
                     },
                 );
@@ -2187,6 +2219,34 @@ pub struct UiBatch {
     pub image: AssetId<Image>,
 }
 
+impl UiBatch {
+    fn append_item(&mut self, phase_range: &mut Range<u32>, indices: Range<u32>) -> bool {
+        if indices.is_empty() {
+            return false;
+        }
+        self.range.end = indices.end;
+        phase_range.end += 1;
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fully_clipped_glyph_item_does_not_publish_a_draw_range() {
+    let mut clip = CalculatedClip::default();
+    clip.push_rect(Rect::new(10.0, 10.0, 20.0, 20.0), Affine2::IDENTITY);
+    let glyph = QUAD_VERTEX_POSITIONS.map(|point| (point, Vec2::ZERO));
+    let mesh = ClipMesh::new(Some(&clip), &glyph, Vec2::lerp);
+    let mut batch = UiBatch { range: 6..6, image: AssetId::default() };
+    let mut phase = 2..2;
+    assert!(!batch.append_item(&mut phase, 6..6 + mesh.index_count()));
+    assert!(phase.is_empty());
+    assert!(batch.range.is_empty());
+    assert!(batch.append_item(&mut phase, 6..12));
+    assert_eq!(batch.range, 6..12);
+    assert_eq!(phase, 2..3);
+}
+
 /// The values here should match the values for the constants in `ui.wesl`
 pub mod shader_flags {
     /// Texture should be ignored
@@ -2209,6 +2269,7 @@ pub mod shader_flags {
     pub const GLYPH_ALPHA_MASK: u32 = 8192;
     pub const TRIANGLE: u32 = 16384;
     pub const TRIANGLE_DOWN: u32 = 32768;
+    pub const DASHED_OUTLINE: u32 = 65536;
 }
 
 pub fn queue_uinodes(
@@ -2436,6 +2497,7 @@ pub fn prepare_uinodes(
                         continue;
                     }
                 }
+                let first_index = vertices_index;
                 match &extracted_uinode.item {
                     ExtractedUiItem::Node {
                         atlas_scaling,
@@ -2524,7 +2586,7 @@ pub fn prepare_uinodes(
                             _ => {}
                         }
 
-                        let vertices = clip_polygon(
+                        let vertices = ClipMesh::new(
                             extracted_uinode.clip.as_ref(),
                             &[
                                 (positions[0], (uvs[0], points[0])),
@@ -2542,7 +2604,7 @@ pub fn prepare_uinodes(
 
 
                         let pixel_steps = local_pixel_steps(transform);
-                        for &(position, (uv, point)) in &vertices {
+                        for &(position, (uv, point)) in vertices.vertices() {
                             ui_meta.vertices.push(UiVertex {
                                 position: position.extend(0.).into(),
                                 uv: uv.into(),
@@ -2562,14 +2624,11 @@ pub fn prepare_uinodes(
                             });
                         }
 
-                        for i in 1..vertices.len() as u32 - 1 {
-                            ui_meta.indices.push(indices_index);
-                            ui_meta.indices.push(indices_index + i);
-                            ui_meta.indices.push(indices_index + i + 1);
+                        for index in vertices.indices(indices_index) {
+                            ui_meta.indices.push(index);
                         }
-
-                        vertices_index += 3 * (vertices.len() as u32 - 2);
-                        indices_index += vertices.len() as u32;
+                        vertices_index += vertices.index_count();
+                        indices_index += vertices.vertex_count();
                     }
                     ExtractedUiItem::Glyphs { glyphs } => {
                         let image = gpu_images
@@ -2588,7 +2647,7 @@ pub fn prepare_uinodes(
                                 transform.transform_point2(glyph.translation + pos * rect_size)
                             });
 
-                            let vertices = clip_polygon(
+                            let vertices = ClipMesh::new(
                                 extracted_uinode.clip.as_ref(),
                                 &[
                                     (
@@ -2615,11 +2674,10 @@ pub fn prepare_uinodes(
                                 Vec2::lerp,
                             );
                             if vertices.is_empty() {
-                                batch_image_handle = None;
                                 continue;
                             }
 
-                            for vertex in &vertices {
+                            for vertex in vertices.vertices() {
                                 ui_meta.vertices.push(UiVertex {
                                     position: vertex.0.extend(0.).into(),
                                     uv: vertex.1.into(),
@@ -2639,25 +2697,31 @@ pub fn prepare_uinodes(
                                 });
                             }
 
-                            for i in 1..vertices.len() as u32 - 1 {
-                                ui_meta.indices.push(indices_index);
-                                ui_meta.indices.push(indices_index + i);
-                                ui_meta.indices.push(indices_index + i + 1);
+                            for index in vertices.indices(indices_index) {
+                                ui_meta.indices.push(index);
                             }
-
-                            vertices_index += 3 * (vertices.len() as u32 - 2);
-                            indices_index += vertices.len() as u32;
+                            vertices_index += vertices.index_count();
+                            indices_index += vertices.vertex_count();
                         }
                     }
                 }
-                existing_batch.unwrap().1.range.end = vertices_index;
-                ui_phase.items[batch_item_index].batch_range_mut().end += 1;
-                batch_main_entity = Some(main_entity);
+                if existing_batch.unwrap().1.append_item(
+                    ui_phase.items[batch_item_index].batch_range_mut(),
+                    first_index..vertices_index,
+                ) {
+                    batch_main_entity = Some(main_entity);
+                } else {
+                    // An empty glyph run occupies no phase range. Start a new batch
+                    // at the next item so an item-count range cannot cross this gap.
+                    batch_image_handle = None;
+                    batch_main_entity = None;
+                }
             }
         }
 
         ui_meta.vertices.write_buffer(&render_device, &render_queue);
         ui_meta.indices.write_buffer(&render_device, &render_queue);
+        batches.retain(|(_, batch)| !batch.range.is_empty());
         *previous_len = batches.len();
         commands.try_insert_batch(batches);
     }

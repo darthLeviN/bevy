@@ -221,6 +221,7 @@ fn toggle_mode(
                 *mode = SpacingMode::Px;
                 LetterSpacing::Px(v * rem_size.0)
             }
+            LetterSpacing::Em(_) => continue,
         };
         *spacing = new_spacing;
     }
@@ -270,6 +271,7 @@ fn update_letter_spacing(
                     text.0 = format!("LetterSpacing::Rem({:.2})", new_value);
                 }
             }
+            LetterSpacing::Em(_) => {}
         }
     }
 }

@@ -4,6 +4,65 @@ use smallvec::SmallVec;
 
 const INLINE_CAPACITY: usize = 16;
 
+type Fan<T> = SmallVec<[(Vec2, T); INLINE_CAPACITY]>;
+
+pub(crate) struct ClipMesh<T>(SmallVec<[Fan<T>; 1]>);
+
+impl<T: Copy> ClipMesh<T> {
+    pub(crate) fn new(
+        clip: Option<&CalculatedClip>, vertices: &[(Vec2, T)],
+        interpolate: impl Fn(T, T, f32) -> T + Copy,
+    ) -> Self {
+        Self(clip_fans(clip, vertices, interpolate))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub(crate) fn vertices(&self) -> impl Iterator<Item = &(Vec2, T)> { self.0.iter().flatten() }
+    pub(crate) fn vertex_count(&self) -> u32 { self.0.iter().map(|fan| fan.len() as u32).sum() }
+    pub(crate) fn index_count(&self) -> u32 { self.0.iter().map(|fan| 3 * (fan.len() as u32 - 2)).sum() }
+    pub(crate) fn indices(&self, base: u32) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().scan(base, |start, fan| {
+            let base = *start;
+            *start += fan.len() as u32;
+            Some((1..fan.len() as u32 - 1).flat_map(move |i| [base, base + i, base + i + 1]))
+        }).flatten()
+    }
+    pub(crate) fn triangles(&self) -> impl Iterator<Item = (Vec2, T)> + '_ {
+        self.0.iter().flat_map(|fan| (1..fan.len() - 1).flat_map(|i| [fan[0], fan[i], fan[i + 1]]))
+    }
+}
+
+/// Intersects a convex primitive with all rectangular and polygon clips.
+/// Every returned fan covers a separate area of the original primitive.
+pub(crate) fn clip_fans<T: Copy>(
+    clip: Option<&CalculatedClip>,
+    vertices: &[(Vec2, T)],
+    interpolate: impl Fn(T, T, f32) -> T + Copy,
+) -> SmallVec<[Fan<T>; 1]> {
+    let fan = clip_polygon(clip, vertices, interpolate);
+    if fan.is_empty() { return SmallVec::new(); }
+    let mut fans: SmallVec<[Fan<T>; 1]> = smallvec::smallvec![fan];
+    for shape in clip.map_or(&[][..], CalculatedClip::polygons) {
+        let mut next = SmallVec::new();
+        for fan in &fans {
+            for &[a, b, c] in shape {
+                let orientation = (b - a).perp_dot(c - a).signum();
+                let mut visible = fan.clone();
+                let mut scratch = SmallVec::new();
+                for (start, end) in [(a, b), (b, c), (c, a)] {
+                    let normal = (end - start).perp() * orientation;
+                    edge_clip(&visible, &mut scratch, Affine2::IDENTITY, -start.dot(normal), normal, interpolate);
+                    core::mem::swap(&mut visible, &mut scratch);
+                    if visible.len() < 3 { break; }
+                }
+                if visible.len() >= 3 { next.push(visible); }
+            }
+        }
+        fans = next;
+    }
+    fans
+}
+
 /// Clips a polygon using the [Sutherland-Hodgman](https://en.wikipedia.org/wiki/Sutherland-Hodgman_algorithm)
 /// algorithm and interpolates the attribute values.
 ///
@@ -125,6 +184,29 @@ mod tests {
             (vec2(1., 1.), vec2(1., 1.)),
             (vec2(-1., 1.), vec2(-1., 1.)),
         ]
+    }
+
+    #[test]
+    fn polygon_paint_keeps_separate_fans_and_interpolates_uvs() {
+        let mut clip = CalculatedClip::default();
+        clip.push_polygon(vec![
+            [vec2(-1., -1.), vec2(-0.5, -1.), vec2(-1., 1.)],
+            [vec2(0.5, -1.), vec2(1., -1.), vec2(1., 1.)],
+        ]);
+        clip.push_rect(Rect::from_corners(vec2(-1., -0.5), vec2(1., 0.5)), Affine2::IDENTITY);
+        let mesh = ClipMesh::new(Some(&clip), &quad(), Vec2::lerp);
+        let vertices = mesh.vertices().copied().collect::<Vec<_>>();
+        let indices = mesh.indices(0).collect::<Vec<_>>();
+        assert_eq!(mesh.index_count() as usize, indices.len());
+        assert!(!indices.is_empty());
+        assert!(vertices.iter().all(|(p, uv)| p.abs_diff_eq(*uv, 1e-5)));
+        let mut area = 0.;
+        for triangle in indices.chunks_exact(3) {
+            let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|i| vertices[i as usize].0);
+            assert!(a.x.signum() == b.x.signum() && b.x.signum() == c.x.signum());
+            area += (b - a).perp_dot(c - a).abs() * 0.5;
+        }
+        assert!((area - 0.5).abs() < 1e-5);
     }
 
     #[test]

@@ -2,8 +2,18 @@
 
 ## Fork: subtree filters (experimental)
 
-`bevy_ui::UiFilter` attaches an ordered list of `UiFilterOperation::DropShadow`
-operations to an existing UI node. Each operation blurs the isolated subtree's
+`bevy_ui::UiFilter` attaches an ordered list of operations to an existing UI node.
+`UiFilterOperation::Opacity(value)` scales the already-composed subtree's
+premultiplied color and alpha once, rather than changing descendant colors. Values
+are clamped to `[0, 1]` (NaN is treated as 1). Nested groups compose inside out.
+For independent group opacity, insert `bevy_ui::UiOpacity(0.5)` on the node.
+Extraction appends it after any `UiFilter` operations, without modifying the
+component; explicit filter opacity remains an ordered filter operation. The
+component defaults to 1 and can be updated or removed independently. Values at or
+above 1 and NaN need no separate opacity operation; values below 0 clamp to 0.
+Opacity-only nodes use the same subtree composition and limitations as filters.
+
+Each `UiFilterOperation::DropShadow` blurs the isolated subtree's
 alpha, colors and offsets the mask, then draws the original content over the
 shadow. A subsequent operation takes the previous result as its source. The
 last operation draws the shadow onto the actual backdrop before drawing the
@@ -38,12 +48,26 @@ reused by nesting depth; reduced masks and intermediate filter-chain results
 are shared across siblings. The unfiltered path is used while the filter pipeline
 is unavailable.
 
-Current limitations: ancestor clipping is additionally applied as an axis-aligned
-intersection at final composition; the existing UI extraction still clips source
-geometry before filtering. This is not exact CSS filter/clip ordering near clip
-edges, and transformed clip shapes are not reconstructed by the composite pass.
+Final composition clips filtered and masked pixels to the same inherited
+rectangular and polygon geometry as ordinary UI paint, including rotated clips.
+The existing UI extraction still clips source geometry before filtering, so an
+effect can sample differently near an ancestor's edge than it does in CSS.
 The full-target scratch allocation and per-pixel Gaussian sampling have not been
 profiled. No automatic camera or input setup is required beyond `UiRenderPlugin`.
+
+### Image masks
+
+`bevy_ui::UiMask` applies a single image's alpha to the finished subtree, after
+its filters. A `None` image disables masking; a requested image that is not ready
+makes the subtree transparent. The mask is positioned and clipped in the node's
+transformed border box. Image RGB is ignored. The renderer blends the masked
+capture into the existing target, restricted to that box, without changing
+layout or picking.
+
+The isolated `centered_contain_mask_composites_alpha_without_tinting_or_repeating`
+regression exercises the production pass planner and shader with opaque,
+translucent and transparent mask texels. It also checks that pixels outside the
+centered tile and the viewport offset are preserved.
 
 ### Single-edge pixel regression
 

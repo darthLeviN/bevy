@@ -1,17 +1,22 @@
 //! Extraction and ordering plans for subtree UI filters.
 
+use bevy_asset::AssetId;
 use bevy_camera::visibility::InheritedVisibility;
 use bevy_ecs::{
     entity::EntityHashMap,
     prelude::{ChildOf, Entity, Query, Res, ResMut, Resource},
     system::SystemParam,
 };
+use bevy_image::Image;
 use bevy_math::{Affine2, Rect, Vec2};
 use bevy_render::{sync_world::MainEntity, Extract};
-use bevy_ui::{CalculatedClip, ComputedNode, Display, Node, UiFilter, UiFilterOperation, UiStack};
+use bevy_ui::{
+    BackgroundRepeat, CalculatedClip, ComputedNode, Display, Node, UiFilter, UiFilterOperation,
+    UiGlobalTransform, UiMask, UiMaskSize, UiOpacity, UiStack,
+};
 
 use crate::{
-    box_shadow::ExtractedBoxShadows, clipping::clip_polygon, gradient::ExtractedGradients,
+    box_shadow::ExtractedBoxShadows, clipping::ClipMesh, gradient::ExtractedGradients,
     ui_material::UiMaterial, ui_material_pipeline::ExtractedUiMaterialNodes,
     ui_texture_slice_pipeline::ExtractedUiTextureSlices, ExtractedUiItem, ExtractedUiNode,
     ExtractedUiNodes,
@@ -31,9 +36,32 @@ pub struct UiFilterGroup {
     pub operations: Vec<UiFilterOperation>,
     /// Logical-to-physical scale for resolving filter lengths.
     pub scale_factor: f32,
-    /// Intersection of inherited ancestor clips in camera-local physical
-    /// coordinates. The root's own overflow clip is not included.
-    pub clip: Option<Rect>,
+    /// Inherited ancestor clip geometry in camera-local physical coordinates.
+    /// The root's own overflow clip is not included.
+    pub clip: Option<CalculatedClip>,
+    /// Image mask applied after the composited operations, if specified.
+    pub mask: Option<ExtractedUiMask>,
+}
+
+/// A mask image and its positioning box in camera-local physical coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct ExtractedUiMask {
+    pub(crate) image: AssetId<Image>,
+    pub(crate) transform: Affine2,
+    pub(crate) box_size: Vec2,
+    pub(crate) position: Vec2,
+    pub(crate) size: UiMaskSize,
+    pub(crate) repeat: BackgroundRepeat,
+}
+
+impl ExtractedUiMask {
+    pub(crate) fn bounds(self) -> Option<Rect> {
+        if self.box_size.is_finite() && self.box_size.min_element() > 0.0 {
+            quad_bounds(self.transform, Rect::from_center_size(Vec2::ZERO, self.box_size), None)
+        } else {
+            None
+        }
+    }
 }
 
 /// Per-frame UI filter groups extracted from the existing UI hierarchy.
@@ -60,7 +88,8 @@ struct FilterNode {
     parent: Option<Entity>,
     operations: Vec<UiFilterOperation>,
     scale_factor: f32,
-    clip: Option<Rect>,
+    clip: Option<CalculatedClip>,
+    mask: Option<ExtractedUiMask>,
     eligible: bool,
 }
 
@@ -71,18 +100,19 @@ fn build_filter_groups(stack: &[Entity], nodes: &[FilterNode]) -> Vec<UiFilterGr
     for node in nodes {
         parents.insert(node.entity, node.parent);
 
-        if node.eligible && !node.operations.is_empty() {
+        if node.eligible && (!node.operations.is_empty() || node.mask.is_some()) {
             filters.push((
                 node.entity,
                 node.operations.clone(),
                 node.scale_factor,
-                node.clip,
+                node.clip.clone(),
+                node.mask,
             ));
         }
     }
 
     let mut groups = Vec::new();
-    for (root, operations, scale_factor, clip) in filters {
+    for (root, operations, scale_factor, clip, mask) in filters {
         let mut members = Vec::new();
         for &entity in stack {
             let mut current = Some(entity);
@@ -101,6 +131,7 @@ fn build_filter_groups(stack: &[Entity], nodes: &[FilterNode]) -> Vec<UiFilterGr
                 operations,
                 scale_factor,
                 clip,
+                mask,
             });
         }
     }
@@ -123,10 +154,15 @@ pub(crate) fn clear_material_bounds(mut bounds: ResMut<ExtractedMaterialBounds>)
 
 pub(crate) fn extract_material_bounds<M: UiMaterial>(
     filters: Extract<Query<&UiFilter>>,
+    opacities: Extract<Query<&UiOpacity>>,
+    masks: Extract<Query<&UiMask>>,
     materials: Res<ExtractedUiMaterialNodes<M>>,
     mut bounds: ResMut<ExtractedMaterialBounds>,
 ) {
-    if !filters.iter().any(|filter| !filter.is_empty()) {
+    if !filters.iter().any(|filter| !filter.is_empty())
+        && !opacities.iter().any(opacity_is_active)
+        && !masks.iter().any(|mask| mask.image.is_some())
+    {
         return;
     }
     for (main, (_, items)) in &materials.uinodes {
@@ -143,11 +179,16 @@ pub(crate) fn extract_ui_filters(
     mut extracted: ResMut<ExtractedUiFilters>,
     stack: Extract<Res<UiStack>>,
     filters: Extract<Query<&UiFilter>>,
+    opacities: Extract<Query<&UiOpacity>>,
+    masks: Extract<Query<&UiMask>>,
     nodes: Extract<
         Query<(
             Entity,
             Option<&ChildOf>,
             Option<&UiFilter>,
+            Option<&UiOpacity>,
+            Option<&UiMask>,
+            Option<&UiGlobalTransform>,
             Option<&ComputedNode>,
             Option<&InheritedVisibility>,
             Option<&Node>,
@@ -155,37 +196,46 @@ pub(crate) fn extract_ui_filters(
         )>,
     >,
 ) {
-    if !filters.iter().any(|filter| !filter.is_empty()) {
+    if !filters.iter().any(|filter| !filter.is_empty())
+        && !opacities.iter().any(opacity_is_active)
+        && !masks.iter().any(|mask| mask.image.is_some())
+    {
         extracted.groups.clear();
         return;
     }
     let nodes = nodes
         .iter()
         .map(
-            |(entity, parent, filter, computed, visibility, node, clip)| {
-                let active_filter = filter.filter(|filter| !filter.is_empty());
-                let scale_factor = if active_filter.is_some() {
+            |(entity, parent, filter, opacity, mask, transform, computed, visibility, node, clip)| {
+                let operations = filter_operations(filter, opacity);
+                let mask = mask.and_then(|mask| Some(ExtractedUiMask {
+                    image: mask.image.as_ref()?.id(),
+                    transform: transform?.into(),
+                    box_size: computed?.size(),
+                    position: mask.position.0,
+                    size: mask.size,
+                    repeat: mask.repeat,
+                }));
+                let active = !operations.is_empty() || mask.is_some();
+                let scale_factor = if active {
                     computed.map_or(1.0, |computed| computed.inverse_scale_factor.recip())
                 } else {
                     1.0
                 };
-                let clip_bounds = active_filter.and_then(|_| clip.and_then(ancestor_clip_bounds));
-                let clip_is_empty = clip_bounds.is_some_and(|bounds| {
-                    bounds.min.x >= bounds.max.x || bounds.min.y >= bounds.max.y
-                });
+
                 FilterNode {
                     entity,
                     parent: parent.map(ChildOf::parent),
-                    operations: active_filter.map_or_else(Vec::new, |filter| filter.0.clone()),
+                    operations,
                     scale_factor,
-                    clip: clip_bounds,
+                    clip: if active { clip.cloned() } else { None },
+                    mask,
                     eligible: filter_group_is_renderable(
-                        filter,
+                        active,
                         computed,
                         visibility,
                         node,
                         clip,
-                        clip_is_empty,
                     ),
                 }
             },
@@ -262,13 +312,13 @@ fn quad_bounds(transform: Affine2, rect: Rect, clip: Option<&CalculatedClip>) ->
         }
     }
     let vertices = corners.map(|point| (point, ()));
-    let clipped = clip_polygon(clip, &vertices, |(), (), _| ());
+    let clipped = ClipMesh::new(clip, &vertices, |(), (), _| ());
     if clipped.is_empty() {
         return Some(Rect::from_corners(Vec2::ZERO, Vec2::ZERO));
     }
     let mut min = Vec2::splat(f32::INFINITY);
     let mut max = Vec2::splat(f32::NEG_INFINITY);
-    for (point, ()) in clipped {
+    for &(point, ()) in clipped.vertices() {
         if !point.is_finite() { return None; }
         min = min.min(point);
         max = max.max(point);
@@ -276,58 +326,32 @@ fn quad_bounds(transform: Affine2, rect: Rect, clip: Option<&CalculatedClip>) ->
     Some(Rect { min, max })
 }
 
+fn opacity_is_active(opacity: &UiOpacity) -> bool {
+    opacity.0 < 1.0
+}
+
+fn filter_operations(filter: Option<&UiFilter>, opacity: Option<&UiOpacity>) -> Vec<UiFilterOperation> {
+    let mut operations = filter.map_or_else(Vec::new, |filter| filter.0.clone());
+    if let Some(opacity) = opacity.filter(|opacity| opacity_is_active(opacity)) {
+        operations.push(UiFilterOperation::Opacity(opacity.0));
+    }
+    operations
+}
+
 fn filter_group_is_renderable(
-    filter: Option<&UiFilter>,
+    active: bool,
     computed: Option<&ComputedNode>,
     visibility: Option<&InheritedVisibility>,
     node: Option<&Node>,
     clip: Option<&CalculatedClip>,
-    clip_is_empty: bool,
 ) -> bool {
-    filter.is_some_and(|filter| !filter.is_empty())
+    active
         && computed.is_some()
         && visibility.is_some_and(|visibility| visibility.get())
         && node.is_some_and(|node| node.display != Display::None)
         && !clip.is_some_and(CalculatedClip::is_fully_clipped)
-        && !clip_is_empty
 }
 
-/// Converts inherited local-space clip rectangles to their camera-local physical
-/// bounds. `CalculatedClip` contains ancestor clipping only; the node's own
-/// overflow clip is intentionally left to its ordinary UI rendering.
-fn ancestor_clip_bounds(clip: &CalculatedClip) -> Option<Rect> {
-    let clip_rects = clip.rects()?;
-    let mut bounds: Option<Rect> = None;
-
-    for clip_rect in clip_rects {
-        let clip_to_camera = clip_rect.world_to_clip_local.inverse();
-        let rect = clip_rect.rect;
-        let corners = [
-            rect.min,
-            Vec2::new(rect.max.x, rect.min.y),
-            rect.max,
-            Vec2::new(rect.min.x, rect.max.y),
-        ];
-        let mut min = Vec2::splat(f32::INFINITY);
-        let mut max = Vec2::splat(f32::NEG_INFINITY);
-        for corner in corners {
-            let point = clip_to_camera.transform_point2(corner);
-            min = min.min(point);
-            max = max.max(point);
-        }
-
-        let rect_bounds = Rect { min, max };
-        bounds = Some(match bounds {
-            Some(bounds) => Rect {
-                min: bounds.min.max(rect_bounds.min),
-                max: bounds.max.min(rect_bounds.max),
-            },
-            None => rect_bounds,
-        });
-    }
-
-    bounds
-}
 
 #[cfg(test)]
 mod tests {
@@ -356,7 +380,36 @@ mod tests {
             operations,
             scale_factor: 1.0,
             clip: None,
+            mask: None,
         }
+    }
+
+    #[test]
+    fn independent_opacity_appends_after_filters_and_preserves_them() {
+        let filter = UiFilter(vec![shadow(), UiFilterOperation::Opacity(0.75)]);
+        assert_eq!(UiOpacity::default().0, 1.0);
+        assert_eq!(filter_operations(Some(&filter), Some(&UiOpacity(0.5))),
+            vec![shadow(), UiFilterOperation::Opacity(0.75), UiFilterOperation::Opacity(0.5)]);
+        assert_eq!(filter.0, vec![shadow(), UiFilterOperation::Opacity(0.75)]);
+        assert_eq!(filter_operations(None, Some(&UiOpacity(0.0))), vec![UiFilterOperation::Opacity(0.0)]);
+        for value in [1.0, 2.0, f32::INFINITY, f32::NAN] {
+            assert!(filter_operations(None, Some(&UiOpacity(value))).is_empty());
+        }
+        assert_eq!(filter_operations(Some(&filter), None), filter.0);
+        let root = Entity::from_raw_u32(1).unwrap();
+        let child = Entity::from_raw_u32(2).unwrap();
+        let nested = Entity::from_raw_u32(3).unwrap();
+        let nodes = vec![
+            test_node(root, None, filter_operations(None, Some(&UiOpacity(0.5)))),
+            test_node(child, Some(root), Vec::new()),
+            test_node(nested, Some(child), filter_operations(None, Some(&UiOpacity(0.25)))),
+        ];
+        let groups = build_filter_groups(&[root, child, nested], &nodes);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].members, vec![root, child, nested]);
+        assert_eq!(groups[1].members, vec![nested]);
+        assert_eq!(groups[0].operations, vec![UiFilterOperation::Opacity(0.5)]);
+        assert_eq!(groups[1].operations, vec![UiFilterOperation::Opacity(0.25)]);
     }
 
     #[test]
@@ -408,54 +461,24 @@ mod tests {
         let node = Node::default();
 
         assert!(!filter_group_is_renderable(
-            Some(&filter),
+            !filter.is_empty(),
             Some(&computed),
             Some(&hidden),
             Some(&node),
             None,
-            false,
         ));
 
         let mut display_none = node.clone();
         display_none.display = Display::None;
         assert!(!filter_group_is_renderable(
-            Some(&filter),
+            !filter.is_empty(),
             Some(&computed),
             Some(&visible),
             Some(&display_none),
             None,
-            false,
         ));
     }
 
-    #[test]
-    fn inherited_clip_bounds_are_transformed_and_intersected_in_camera_space() {
-        let mut clip = CalculatedClip::default();
-        clip.push_rect(
-            Rect::from_corners(Vec2::new(0.0, 0.0), Vec2::new(20.0, 20.0)),
-            Affine2::from_translation(Vec2::new(-10.0, -5.0)),
-        );
-        clip.push_rect(
-            Rect::from_corners(Vec2::new(0.0, 0.0), Vec2::new(20.0, 20.0)),
-            Affine2::from_translation(Vec2::new(-15.0, -12.0)),
-        );
-
-        assert_eq!(
-            ancestor_clip_bounds(&clip),
-            Some(Rect::from_corners(
-                Vec2::new(15.0, 12.0),
-                Vec2::new(30.0, 25.0),
-            )),
-        );
-    }
-
-    #[test]
-    fn fully_clipped_nodes_have_no_ancestor_clip_bounds() {
-        assert_eq!(
-            ancestor_clip_bounds(&CalculatedClip::FullyClipped),
-            None,
-        );
-    }
 
     #[test]
     fn filter_groups_follow_existing_ui_stack_order() {
@@ -483,16 +506,16 @@ mod tests {
         let root = Entity::from_raw_u32(8).unwrap();
         let mut root_node = test_node(root, None, vec![shadow()]);
         root_node.scale_factor = 2.0;
-        root_node.clip = Some(Rect::from_corners(Vec2::ZERO, Vec2::splat(40.0)));
+        let mut clip = CalculatedClip::default();
+        clip.push_rect(Rect::from_corners(Vec2::ZERO, Vec2::splat(40.0)), Affine2::IDENTITY);
+        clip.push_polygon(vec![[Vec2::ZERO, Vec2::X, Vec2::Y]]);
+        root_node.clip = Some(clip.clone());
 
         let groups = build_filter_groups(&[root], &[root_node]);
 
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].scale_factor, 2.0);
-        assert_eq!(
-            groups[0].clip,
-            Some(Rect::from_corners(Vec2::ZERO, Vec2::splat(40.0))),
-        );
+        assert_eq!(groups[0].clip, Some(clip));
     }
 
     #[test]
@@ -531,6 +554,7 @@ mod tests {
                     operations: vec![shadow()],
                     scale_factor: 1.0,
                     clip: None,
+                    mask: None,
                 },
                 UiFilterGroup {
                     root: inner,
@@ -538,6 +562,7 @@ mod tests {
                     operations: vec![shadow()],
                     scale_factor: 1.0,
                     clip: None,
+                    mask: None,
                 },
             ],
         };

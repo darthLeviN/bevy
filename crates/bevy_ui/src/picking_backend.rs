@@ -10,7 +10,8 @@
 //! This backend completely ignores [`FocusPolicy`](crate::FocusPolicy). The design of `bevy_ui`'s
 //! focus systems and the picking plugin are not compatible. Instead, use the optional [`Pickable`] component
 //! to override how an entity responds to picking focus. Nodes without the [`Pickable`] component
-//! will still trigger events and block items below it from being hovered.
+//! will still trigger events and block items below it from being hovered. A node with
+//! [`UiPointerEvents::None`](crate::UiPointerEvents::None) is skipped without changing its `Pickable`.
 //!
 //! ## Implementation Notes
 //!
@@ -21,11 +22,11 @@
 //!   `(-0.5, -0.5, 0.)` at the top left and `(0.5, 0.5, 0.)` in the bottom right. Coordinates are
 //!   relative to the entire node, not just the visible region. This backend does not provide a `normal`.
 
-use crate::{prelude::*, ui_transform::UiGlobalTransform, UiStack};
+use crate::{prelude::*, ui_transform::UiGlobalTransform, UiPointerEvents, UiStack};
 use bevy_app::prelude::*;
 use bevy_camera::{visibility::InheritedVisibility, Camera, RenderTarget};
 use bevy_ecs::{prelude::*, query::QueryData};
-use bevy_math::Vec2;
+use bevy_math::{UVec2, Vec2};
 use bevy_platform::collections::HashMap;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_text::{ComputedTextBlock, TextLayoutInfo};
@@ -81,6 +82,30 @@ impl Plugin for UiPickingPlugin {
     }
 }
 
+/// Optional coverage mask for UI picking, aligned to the node's content box.
+/// Nonzero texels are hittable. The default empty mask has no hits.
+#[derive(Component, Default)]
+pub struct UiPickingMask {
+    /// Width and height of the row-major coverage data, in pixels.
+    pub size: UVec2,
+    /// One coverage byte per texel, starting at the top-left corner.
+    pub coverage: Vec<u8>,
+}
+
+impl UiPickingMask {
+    /// Test a pointer in UI world coordinates against this mask.
+    pub fn contains(&self, node: &ComputedNode, transform: &UiGlobalTransform, point: Vec2) -> bool {
+        let Some(inverse) = transform.try_inverse() else { return false };
+        let content = node.content_box();
+        let uv = (inverse.transform_point2(point) - content.min) / content.size();
+        if !uv.is_finite() || uv.min_element() < 0.0 || uv.max_element() >= 1.0 { return false; }
+        let texel = (uv * self.size.as_vec2()).as_uvec2();
+        if texel.x >= self.size.x || texel.y >= self.size.y { return false; }
+        self.coverage.get(texel.y as usize * self.size.x as usize + texel.x as usize)
+            .is_some_and(|coverage| *coverage > 0)
+    }
+}
+
 /// Main query from bevy's `ui_focus_system`
 #[derive(QueryData)]
 #[query_data(mutable)]
@@ -93,6 +118,8 @@ pub struct NodeQuery {
     target_camera: &'static ComputedUiTargetCamera,
     text_node: Option<(&'static TextLayoutInfo, &'static ComputedTextBlock)>,
     calculated_clip: Option<&'static CalculatedClip>,
+    picking_mask: Option<&'static UiPickingMask>,
+    pointer_events: Option<&'static UiPointerEvents>,
 }
 
 /// Computes the UI node entities under each pointer.
@@ -108,6 +135,7 @@ pub fn ui_picking(
     node_query: Query<NodeQuery>,
     mut output: MessageWriter<PointerHits>,
     pickable_query: Query<&Pickable>,
+    pointer_events: Query<&UiPointerEvents>,
 ) {
     // Map from each camera to its active pointers and their positions in viewport space
     let mut pointer_pos_by_camera = HashMap::<Entity, HashMap<PointerId, Vec2>>::default();
@@ -193,8 +221,10 @@ pub fn ui_picking(
                 continue;
             }
 
-            // If this is a text node, need to do this check per section.
-            if node.text_node.is_none() && settings.require_markers && node.pickable.is_none() {
+            let node_accepts_pointer = node.pointer_events != Some(&UiPointerEvents::None);
+            let node_can_be_hit = node_accepts_pointer && (!settings.require_markers || node.pickable.is_some());
+            // Text sections may have their own pointer-events value.
+            if node.text_node.is_none() && !node_can_be_hit {
                 continue;
             }
 
@@ -202,8 +232,10 @@ pub fn ui_picking(
             // (±0., 0.) is the center with the corners at points (±0.5, ±0.5).
             // Coordinates are relative to the entire node, not just the visible region.
             for (pointer_id, cursor_position) in pointers_on_this_cam.iter() {
-                if node.node.contains_point(*node.transform, *cursor_position)
-                    && node
+                if node.picking_mask.map_or_else(
+                    || node.node.contains_point(*node.transform, *cursor_position),
+                    |mask| mask.contains(node.node, node.transform, *cursor_position),
+                ) && node
                         .calculated_clip
                         .is_none_or(|clip| clip.contains_point(*cursor_position))
                     && let Some(target) = node
@@ -217,13 +249,11 @@ pub fn ui_picking(
                                 text_block,
                             )
                             .filter(|&text_entity| {
-                                !settings.require_markers || pickable_query.contains(text_entity)
+                                pointer_events.get(text_entity).map_or(node_accepts_pointer, |events| *events != UiPointerEvents::None)
+                                    && (!settings.require_markers || pickable_query.contains(text_entity))
                             })
                         })
-                        .or_else(|| {
-                            (!settings.require_markers || node.pickable.is_some())
-                                .then_some(node_entity)
-                        })
+                        .or_else(|| node_can_be_hit.then_some(node_entity))
                 {
                     hit_nodes
                         .entry((camera_entity, *pointer_id))

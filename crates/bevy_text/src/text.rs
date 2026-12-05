@@ -297,10 +297,49 @@ pub enum FontSource {
     ///
     /// For example: `"Arial, Noto Sans, sans-serif"`.
     Families(SmolStr),
+    /// Faces declared for a family, selected using the requested style and weight.
+    Faces(#[template(built_in)] Vec<FontFace>),
     /// Ordered list of font sources.
     List(#[template(built_in)] Vec<FontSource>),
     /// Resolve the font using a generic font family.
     Generic(GenericFontFamily),
+}
+
+/// A declared face and the descriptors used to match it.
+#[derive(Clone, Debug, Reflect, PartialEq, FromTemplate)]
+pub struct FontFace {
+    /// Font asset or local family name.
+    pub source: FontFaceSource,
+    /// Declared face style.
+    pub style: FontStyle,
+    /// Inclusive CSS weight range.
+    pub weight: (FontWeight, FontWeight),
+    /// Loading behavior.
+    pub display: FontDisplay,
+}
+
+/// Source of a declared font face.
+#[derive(Clone, Debug, Reflect, PartialEq, FromTemplate)]
+pub enum FontFaceSource {
+    /// A font asset.
+    #[default]
+    Asset(Handle<Font>),
+    /// A locally available font family.
+    Local(SmolStr),
+}
+
+impl Default for FontFaceSource {
+    fn default() -> Self { Self::Asset(Handle::default()) }
+}
+
+/// Loading behavior for a declared face.
+#[derive(Clone, Copy, Debug, Default, Reflect, PartialEq, Eq, FromTemplate)]
+pub enum FontDisplay {
+    /// Wait for the font asset.
+    #[default]
+    Auto,
+    /// Render a fallback until the asset is available.
+    Swap,
 }
 
 impl FontSource {
@@ -445,7 +484,22 @@ impl FontSource {
         &'a self,
         fonts: &'a Assets<Font>,
     ) -> Result<FontFamily<'a>, TextError> {
+        self.resolve_font_family_for(fonts, FontStyle::Normal, FontWeight::NORMAL)
+    }
+
+    /// Resolve a source using the requested face style and weight.
+    /// Generic family names are matched by [`crate::FontCx`] during shaping,
+    /// using application mappings as well as any discovered system fonts.
+    pub fn resolve_font_family_for<'a>(
+        &'a self,
+        fonts: &'a Assets<Font>,
+        style: FontStyle,
+        weight: FontWeight,
+    ) -> Result<FontFamily<'a>, TextError> {
         Ok(match self {
+            FontSource::Faces(_) => {
+                return self.resolve_faces_owned(fonts, style, weight);
+            }
             FontSource::Handle(handle) => {
                 FontFamily::Single(parley::FontFamilyName::Named(Cow::Borrowed(
                     fonts
@@ -461,35 +515,10 @@ impl FontSource {
                 let font_sources = self.flatten();
                 match font_sources.as_slice() {
                     [] => FontFamily::List(Cow::Owned(Vec::new())),
-                    [source] => match *source {
-                        FontSource::Handle(handle) => {
-                            FontFamily::Single(parley::FontFamilyName::Named(Cow::Borrowed(
-                                fonts
-                                    .get(handle.id())
-                                    .ok_or(TextError::NoSuchFont)?
-                                    .alias
-                                    .as_str(),
-                            )))
-                        }
-                        FontSource::Family(family) => FontFamily::Single(
-                            parley::FontFamilyName::Named(Cow::Borrowed(family.as_str())),
-                        ),
-                        FontSource::Families(source) => {
-                            FontFamily::Source(Cow::Borrowed(source.as_str()))
-                        }
-                        FontSource::Generic(generic_family) => {
-                            #[cfg(not(feature = "system_font_discovery"))]
-                            bevy_log::error_once!( "A generic FontSource ({generic_family:?}) was used, but the `system_font_discovery` \
-                            feature is not enabled. Text may not render. Enable the feature to allow Bevy \
-                            to discover system fonts.");
-                            FontFamily::Single(parley::FontFamilyName::Generic(
-                                (*generic_family).into(),
-                            ))
-                        }
-                        FontSource::List(_) => {
-                            unreachable!("FontSource::flatten should not return lists")
-                        }
-                    },
+                    [source] => return source.resolve_font_family_for(fonts, style, weight),
+                    _ if font_sources.iter().any(|source| matches!(source, FontSource::Faces(_))) => {
+                        return self.resolve_faces_owned(fonts, style, weight);
+                    }
                     _ => {
                         let mut families = Vec::new();
                         for source in font_sources.iter().copied() {
@@ -514,14 +543,11 @@ impl FontSource {
                                             .map_while(Result::ok),
                                     );
                                 }
+                                FontSource::Faces(_) => unreachable!(),
                                 FontSource::List(_) => {
                                     unreachable!("FontSource::flatten should not return lists")
                                 }
                                 FontSource::Generic(generic_family) => {
-                                    #[cfg(not(feature = "system_font_discovery"))]
-                                    bevy_log::error_once!( "A generic FontSource ({generic_family:?}) was used, but the `system_font_discovery` \
-                                    feature is not enabled. Text may not render. Enable the feature to allow Bevy \
-                                    to discover system fonts.");
                                     families.push(parley::FontFamilyName::Generic(
                                         (*generic_family).into(),
                                     ));
@@ -533,13 +559,62 @@ impl FontSource {
                 }
             }
             FontSource::Generic(generic_family) => {
-                #[cfg(not(feature = "system_font_discovery"))]
-                bevy_log::error_once!( "A generic FontSource ({generic_family:?}) was used, but the `system_font_discovery` \
-                feature is not enabled. Text may not render. Enable the feature to allow Bevy \
-                to discover system fonts.");
                 FontFamily::Single(parley::FontFamilyName::Generic((*generic_family).into()))
             }
         })
+    }
+
+    fn resolve_faces_owned<'a>(
+        &self,
+        fonts: &Assets<Font>,
+        style: FontStyle,
+        weight: FontWeight,
+    ) -> Result<FontFamily<'a>, TextError> {
+        let mut families = Vec::new();
+        let mut skipped_swap = false;
+        for source in self.flatten() {
+            if let FontSource::Faces(faces) = source {
+                let style_rank = |face: &FontFace| match (style, face.style) {
+                    (FontStyle::Normal, FontStyle::Normal) | (FontStyle::Italic, FontStyle::Italic)
+                    | (FontStyle::Oblique(_), FontStyle::Oblique(_)) => 0,
+                    (FontStyle::Italic, FontStyle::Oblique(_)) | (FontStyle::Oblique(_), FontStyle::Italic) => 1,
+                    _ => 2,
+                };
+                let weight_rank = |face: &FontFace| {
+                    let lo = face.weight.0.0.min(face.weight.1.0);
+                    let hi = face.weight.0.0.max(face.weight.1.0);
+                    let w = weight.0;
+                    if lo <= w && w <= hi { (0, 0) }
+                    else if w < 400 { if hi < w { (1, w - hi) } else { (2, lo - w) } }
+                    else if w > 500 { if lo > w { (1, lo - w) } else { (2, w - hi) } }
+                    else if lo > w && lo <= 500 { (1, lo - w) }
+                    else if hi < w { (2, w - hi) }
+                    else { (3, lo.saturating_sub(w)) }
+                };
+                if let Some(face) = faces.iter().min_by_key(|face| (style_rank(face), weight_rank(face))) {
+                    match &face.source {
+                        FontFaceSource::Asset(handle) => match fonts.get(handle.id()) {
+                            Some(font) => families.push(parley::FontFamilyName::Named(Cow::Owned(font.alias.clone()))),
+                            None if face.display == FontDisplay::Swap => skipped_swap = true,
+                            None => return Err(TextError::NoSuchFont),
+                        },
+                        FontFaceSource::Local(name) => families.push(parley::FontFamilyName::Named(Cow::Owned(name.to_string()))),
+                    }
+                }
+            } else {
+                match source.resolve_font_family_for(fonts, style, weight)?.into_owned() {
+                    FontFamily::Single(family) => families.push(family),
+                    FontFamily::List(list) => families.extend(list.into_owned()),
+                    FontFamily::Source(source) => families.extend(parley::FontFamilyName::parse_css_list(&source).map_while(Result::ok).map(|family| family.into_owned())),
+                }
+            }
+        }
+        if families.is_empty() && skipped_swap {
+            if let Some(font) = fonts.get(Handle::<Font>::default().id()) {
+                families.push(parley::FontFamilyName::Named(Cow::Owned(font.alias.clone())));
+            }
+        }
+        Ok(FontFamily::List(Cow::Owned(families)))
     }
 }
 
@@ -702,6 +777,38 @@ pub struct TextFont {
     pub font_features: FontFeatures,
     /// OpenType variations for variable fonts that support them.
     pub font_variations: FontVariations,
+    /// Case transformation applied when shaping this span, without changing its source.
+    pub text_transform: TextTransform,
+}
+
+/// Case transformation for displayed text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+#[reflect(Debug, Clone, Default, PartialEq)]
+pub enum TextTransform {
+    /// Preserve source casing.
+    #[default]
+    None,
+    /// Uppercase the first cased character of each word.
+    Capitalize,
+    /// Convert the text to uppercase.
+    Uppercase,
+    /// Convert the text to lowercase.
+    Lowercase,
+}
+
+impl TextTransform {
+    pub(crate) fn append(self, text: &str, output: &mut String, word_started: &mut bool) {
+        for c in text.chars() {
+            let word_character = c.is_alphanumeric() || c == '_' || c == '\'' || c == '’';
+            match self {
+                Self::Capitalize if !*word_started && c.is_alphabetic() => output.extend(c.to_uppercase()),
+                Self::Uppercase => output.extend(c.to_uppercase()),
+                Self::Lowercase => output.extend(c.to_lowercase()),
+                _ => output.push(c),
+            }
+            *word_started = word_character && (*word_started || c.is_alphanumeric());
+        }
+    }
 }
 
 impl TextFont {
@@ -766,6 +873,7 @@ impl Default for TextFont {
             font_features: FontFeatures::default(),
             font_variations: FontVariations::default(),
             font_smoothing: Default::default(),
+            text_transform: TextTransform::None,
         }
     }
 }
@@ -1379,18 +1487,26 @@ pub enum LetterSpacing {
     Px(f32),
     /// Set letter spacing to a multiple of the root font size ([`RemSize`])
     Rem(f32),
+    /// Set letter spacing to a multiple of the text section's logical font size.
+    Em(f32),
 }
 
 impl LetterSpacing {
-    /// Evaluate a [`LetterSpacing`] into logical pixels either
-    /// because it specifies them directly or using the global
-    /// [`RemSize`] resource.
-    pub(crate) fn eval(self, rem_size: RemSize) -> f32 {
+    /// Evaluate a [`LetterSpacing`] into logical pixels.
+    pub(crate) fn eval(self, rem_size: RemSize, logical_font_size: f32) -> f32 {
         match self {
             LetterSpacing::Px(px) => px,
             LetterSpacing::Rem(rem) => rem * rem_size.0,
+            LetterSpacing::Em(em) => em * logical_font_size,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn em_letter_spacing_uses_the_logical_font_size() {
+    assert_eq!(LetterSpacing::Em(0.125).eval(RemSize(16.0), 12.0), 1.5);
+    assert_eq!(LetterSpacing::Em(0.125).eval(RemSize(16.0), 24.0), 3.0);
 }
 
 impl Default for LetterSpacing {
@@ -1671,6 +1787,48 @@ mod tests {
     use crate::Font;
 
     use super::*;
+
+    #[test]
+    fn faces_match_style_and_css_weight_ranges() {
+        let face = |name: &str, style, low, high| FontFace {
+            source: FontFaceSource::Local(name.into()), style,
+            weight: (FontWeight(low), FontWeight(high)), display: FontDisplay::Auto,
+        };
+        let source = FontSource::Faces(vec![
+            face("regular", FontStyle::Normal, 400, 400),
+            face("medium", FontStyle::Normal, 500, 500),
+            face("bold", FontStyle::Normal, 700, 900),
+            face("italic", FontStyle::Italic, 400, 400),
+        ]);
+        let fonts = Assets::<Font>::default();
+        for (style, weight, expected) in [
+            (FontStyle::Normal, 450, "medium"),
+            (FontStyle::Normal, 600, "bold"),
+            (FontStyle::Normal, 800, "bold"),
+            (FontStyle::Italic, 700, "italic"),
+        ] {
+            assert_eq!(source.resolve_font_family_for(&fonts, style, FontWeight(weight)).unwrap(),
+                FontFamily::List(Cow::Owned(vec![parley::FontFamilyName::Named(Cow::Owned(expected.into()))])));
+        }
+    }
+
+    #[test]
+    fn swap_face_falls_back_then_uses_loaded_asset() {
+        let mut fonts = Assets::<Font>::default();
+        let handle = fonts.reserve_handle();
+        let source = FontSource::list([FontSource::Faces(vec![FontFace {
+            source: FontFaceSource::Asset(handle.clone()), style: FontStyle::Normal,
+            weight: (FontWeight(400), FontWeight(400)), display: FontDisplay::Swap,
+        }]), FontSource::family("fallback")]);
+        let resolve = |fonts: &Assets<Font>| source.resolve_font_family_for(fonts, FontStyle::Normal, FontWeight(400)).unwrap().into_owned();
+        assert_eq!(resolve(&fonts), FontFamily::List(Cow::Owned(vec![parley::FontFamilyName::Named(Cow::Owned("fallback".into()))])));
+        let mut font = Font::from_bytes(Vec::new());
+        font.alias = "loaded".into();
+        fonts.insert(handle.id(), font).unwrap();
+        assert_eq!(resolve(&fonts), FontFamily::List(Cow::Owned(vec![parley::FontFamilyName::Named(Cow::Owned("loaded".into())), parley::FontFamilyName::Named(Cow::Owned("fallback".into()))])));
+        fonts.remove(handle.id());
+        assert_eq!(resolve(&fonts), FontFamily::List(Cow::Owned(vec![parley::FontFamilyName::Named(Cow::Owned("fallback".into()))])));
+    }
 
     #[test]
     fn flattening_single_font_source_returns_source() {

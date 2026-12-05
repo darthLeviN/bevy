@@ -116,7 +116,7 @@ pub fn update_editable_text_content_size(
                 .collection
                 .query(&mut font_context.source_cache);
 
-            match text_font.font.resolve_font_family(fonts.as_ref()).ok()? {
+            match text_font.font.resolve_font_family_for(fonts.as_ref(), text_font.style, text_font.weight).ok()? {
                 parley::FontFamily::Source(source) => {
                     query.set_families(
                         parley::FontFamilyName::parse_css_list(&source)
@@ -223,7 +223,7 @@ pub fn update_editable_text_styles(
         }
 
         if text_font.is_changed()
-            && let Ok(resolved_family) = text_font.font.resolve_font_family(fonts.as_ref())
+            && let Ok(resolved_family) = text_font.font.resolve_font_family_for(fonts.as_ref(), text_font.style, text_font.weight)
         {
             let family = resolved_family.into_owned();
             let style_set = editable_text.editor.edit_styles();

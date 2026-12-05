@@ -111,6 +111,10 @@ pub fn load_font_assets_into_font_collection(
                 .into_iter()
                 .any(|source| match source {
                     FontSource::Handle(handle) => new_asset_ids.contains(&handle.id()),
+                    FontSource::Faces(faces) => faces.iter().any(|face| match &face.source {
+                        crate::FontFaceSource::Asset(handle) => new_asset_ids.contains(&handle.id()),
+                        crate::FontFaceSource::Local(name) => font_cx.collection.family_id(name.as_str()).is_some_and(|id| new_family_ids.contains(&id)),
+                    }),
                     FontSource::Family(name) => font_cx
                         .collection
                         .family_id(name.as_str())
@@ -196,6 +200,34 @@ mod tests {
             .collection
             .family_id(&font_alias)
             .is_none());
+    }
+
+    #[test]
+    fn face_asset_arrival_and_removal_mark_text_changed() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Font>>()
+            .init_resource::<FontCx>()
+            .add_systems(Update, load_font_assets_into_font_collection);
+        let handle = app.world().resource::<Assets<Font>>().reserve_handle();
+        let entity = app.world_mut().spawn(TextFont {
+            font: FontSource::Faces(vec![crate::FontFace {
+                source: crate::FontFaceSource::Asset(handle.clone()),
+                style: crate::FontStyle::Normal,
+                weight: (crate::FontWeight(400), crate::FontWeight(400)),
+                display: crate::FontDisplay::Swap,
+            }]),
+            ..Default::default()
+        }).id();
+        app.update();
+        let before = app.world().entity(entity).get_ref::<TextFont>().unwrap().last_changed();
+        app.world_mut().resource_mut::<Assets<Font>>().insert(handle.id(),
+            Font::from_bytes(include_bytes!("FiraMono-subset.ttf").to_vec())).unwrap();
+        app.update();
+        let loaded = app.world().entity(entity).get_ref::<TextFont>().unwrap().last_changed();
+        assert_ne!(before, loaded);
+        app.world_mut().resource_mut::<Assets<Font>>().remove(handle.id());
+        app.update();
+        assert_ne!(loaded, app.world().entity(entity).get_ref::<TextFont>().unwrap().last_changed());
     }
 
     #[test]

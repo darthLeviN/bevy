@@ -1,6 +1,6 @@
 use core::{hash::Hash, ops::Range};
 
-use crate::clipping::clip_polygon;
+use crate::clipping::ClipMesh;
 use crate::*;
 use bevy_asset::*;
 use bevy_color::{ColorToComponents, LinearRgba};
@@ -649,7 +649,7 @@ pub fn prepare_ui_slices(
                         &texture_slices.image_scale_mode,
                     );
 
-                    let vertices = clip_polygon(
+                    let vertices = ClipMesh::new(
                         texture_slices.clip.as_ref(),
                         &[
                             (positions[0], uvs[0]),
@@ -665,7 +665,7 @@ pub fn prepare_ui_slices(
                         continue;
                     }
 
-                    for vertex in &vertices {
+                    for vertex in vertices.vertices() {
                         ui_meta.vertices.push(UiTextureSliceVertex {
                             position: vertex.0.extend(0.).into(),
                             uv: vertex.1.into(),
@@ -677,14 +677,11 @@ pub fn prepare_ui_slices(
                         });
                     }
 
-                    for i in 1..vertices.len() as u32 - 1 {
-                        ui_meta.indices.push(indices_index);
-                        ui_meta.indices.push(indices_index + i);
-                        ui_meta.indices.push(indices_index + i + 1);
+                    for index in vertices.indices(indices_index) {
+                        ui_meta.indices.push(index);
                     }
-
-                    vertices_index += 3 * (vertices.len() as u32 - 2);
-                    indices_index += vertices.len() as u32;
+                    vertices_index += vertices.index_count();
+                    indices_index += vertices.vertex_count();
 
                     existing_batch.unwrap().1.range.end = vertices_index;
                     ui_phase.items[batch_item_index].batch_range_mut().end += 1;

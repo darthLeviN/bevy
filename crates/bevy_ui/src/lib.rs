@@ -17,6 +17,7 @@ pub mod interaction_states;
 pub mod measurement;
 pub mod update;
 pub mod widget;
+mod clip_path;
 
 pub mod gradients;
 #[cfg(feature = "bevy_picking")]
@@ -35,8 +36,11 @@ pub mod experimental;
 mod focus;
 mod geometry;
 mod layout;
+mod outline_style;
 mod stack;
+mod ui_mask;
 mod ui_node;
+mod ui_opacity;
 
 use bevy_text::{detect_text_needs_rerender, EditableTextSystems};
 pub use focus::*;
@@ -47,9 +51,13 @@ pub use interaction_states::{
 };
 pub use layout::*;
 pub use measurement::*;
+pub use outline_style::OutlineStyle;
+pub use ui_mask::{UiMask, UiMaskPosition, UiMaskSize};
 pub use ui_node::*;
+pub use clip_path::UiClipPath;
+pub use ui_opacity::UiOpacity;
 pub use ui_transform::*;
-pub use widget::TextNodeFlags;
+pub use widget::{TextNodeFlags, TextOverflow};
 
 /// The UI prelude.
 ///
@@ -72,7 +80,10 @@ pub mod prelude {
         crate::{
             geometry::*,
             gradients::*,
+            outline_style::OutlineStyle,
+            ui_mask::{UiMask, UiMaskPosition, UiMaskSize},
             ui_node::*,
+            ui_opacity::UiOpacity,
             ui_transform::*,
             widget::{ImageNode, InlineImage, Label, NodeImageMode, ViewportNode},
             UiScale,

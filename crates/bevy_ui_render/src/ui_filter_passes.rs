@@ -1,10 +1,13 @@
-//! Raster tasks for one CSS `drop-shadow()`. Geometry is in physical pixels.
+//! Raster tasks for UI subtree effects. Geometry is in physical pixels.
 
+use bevy_asset::AssetId;
 use bevy_camera::CompositingSpace;
-
-use bevy_math::{Rect, UVec2, Vec2, Vec4};
+use bevy_image::Image;
+use bevy_math::{Rect, UVec2, Vec2, Vec3, Vec4};
 use bevy_render::render_resource::ShaderType;
-use bevy_ui::UiFilterOperation;
+use bevy_ui::{BackgroundRepeat, UiFilterOperation, UiMaskSize};
+
+use crate::ui_filter::ExtractedUiMask;
 use smallvec::SmallVec;
 
 pub(super) fn css_drop_shadow_sigma(length: f32, scale: f32) -> f32 {
@@ -54,7 +57,7 @@ impl Slot {
 
 #[derive(Clone, Copy, ShaderType, Default)]
 pub(super) struct Params {
-    color: Vec4,
+    pub(super) color: Vec4,
     shadow_clip: Vec4,
     output_clip: Vec4,
     origin: Vec2,
@@ -64,9 +67,91 @@ pub(super) struct Params {
     coefficients: Vec2,
     offset: Vec2,
     support: u32,
-    mode: u32,
+    pub(super) mode: u32,
     pub(super) source_space: u32,
     pub(super) backdrop_space: u32,
+    mask_local_x: Vec3,
+    mask_local_y: Vec3,
+    mask_box_size: Vec2,
+    mask_repeat: u32,
+}
+
+impl Params {
+    pub(super) fn copy_backdrop() -> Self {
+        Self { mode: 7, ..Default::default() }
+    }
+}
+
+pub(super) struct ImageMaskPass {
+    pub image: AssetId<Image>,
+    pub scissor: [u32; 4],
+    pub params: Params,
+}
+
+pub(super) fn image_mask_pass(
+    mask: ExtractedUiMask,
+    intrinsic_size: UVec2,
+    scale_factor: f32,
+    viewport: Rect,
+    paint_clip: Rect,
+    source_is_css: bool,
+    space: Option<CompositingSpace>,
+) -> Option<ImageMaskPass> {
+    let bounds = mask.bounds()?;
+    let clip = Rect {
+        min: bounds.min + viewport.min,
+        max: bounds.max + viewport.min,
+    }.intersect(paint_clip);
+    if clip.is_empty() || !mask.position.is_finite() || intrinsic_size.min_element() == 0 {
+        return None;
+    }
+
+    let intrinsic = intrinsic_size.as_vec2();
+    let fit = mask.box_size / intrinsic;
+    let scale = match mask.size {
+        UiMaskSize::Auto => scale_factor,
+        UiMaskSize::Contain => fit.min_element(),
+        UiMaskSize::Cover => fit.max_element(),
+    };
+    let tile = intrinsic * scale;
+    let inverse = mask.transform.inverse();
+    if !inverse.is_finite() || !tile.is_finite() || tile.min_element() <= 0.0 {
+        return None;
+    }
+
+    let local_origin = inverse.transform_point2(-viewport.min) + mask.box_size * 0.5;
+    let min = clip.min.floor().as_uvec2();
+    let size = clip.max.ceil().as_uvec2() - min;
+    Some(ImageMaskPass {
+        image: mask.image,
+        scissor: [min.x, min.y, size.x, size.y],
+        params: Params {
+            mode: 6,
+            origin: (mask.box_size - tile) * mask.position,
+            scale: tile.recip(),
+            output_clip: Vec4::new(paint_clip.min.x, paint_clip.min.y, paint_clip.max.x, paint_clip.max.y),
+            mask_local_x: Vec3::new(inverse.matrix2.x_axis.x, inverse.matrix2.y_axis.x, local_origin.x),
+            mask_local_y: Vec3::new(inverse.matrix2.x_axis.y, inverse.matrix2.y_axis.y, local_origin.y),
+            mask_box_size: mask.box_size,
+            mask_repeat: match mask.repeat {
+                BackgroundRepeat::NoRepeat => 0,
+                BackgroundRepeat::RepeatX => 1,
+                BackgroundRepeat::RepeatY => 2,
+                BackgroundRepeat::Repeat => 3,
+            },
+            source_space: u32::from(source_is_css),
+            backdrop_space: compositing_space_id(space),
+            ..Default::default()
+        },
+    })
+}
+
+fn compositing_space_id(space: Option<CompositingSpace>) -> u32 {
+    match space {
+        Some(CompositingSpace::Srgb) => 1,
+        Some(CompositingSpace::Oklab) => 2,
+        None | Some(CompositingSpace::Linear) => 0,
+    }
 }
 
 pub(super) enum ShadowTarget {
@@ -97,7 +182,27 @@ pub(super) fn shadow_passes(
     source_is_css: bool,
     target: ShadowTarget,
 ) -> ShadowPasses {
-    let UiFilterOperation::DropShadow { offset, blur_radius, color } = operation;
+    let (offset, blur_radius, color) = match operation {
+        UiFilterOperation::DropShadow { offset, blur_radius, color } => (offset, blur_radius, color),
+        UiFilterOperation::Opacity(opacity) => {
+            let mut params = Params {
+                mode: 4,
+                color: Vec4::splat(if opacity.is_nan() { 1.0 } else { opacity.clamp(0.0, 1.0) }),
+                source_space: u32::from(source_is_css),
+                ..Default::default()
+            };
+            let target = match target {
+                ShadowTarget::Intermediate => Slot::Output,
+                ShadowTarget::Backdrop { clip, space } => {
+                    params.mode = 5;
+                    params.output_clip = Vec4::new(clip.min.x, clip.min.y, clip.max.x, clip.max.y);
+                    params.backdrop_space = compositing_space_id(space);
+                    Slot::Destination
+                }
+            };
+            return smallvec::smallvec![EffectPass { source: Slot::Source, secondary: Slot::Source, target, size, params }];
+        }
+    };
     let sigma = css_drop_shadow_sigma(blur_radius, scale_factor);
     let offset = offset * scale_factor;
     let shadow = shadow_rect(bounds, sigma, offset);
@@ -159,11 +264,7 @@ pub(super) fn shadow_passes(
         ShadowTarget::Backdrop { clip, space } => {
             params.mode = 3;
             params.output_clip = Vec4::new(clip.min.x, clip.min.y, clip.max.x, clip.max.y);
-            params.backdrop_space = match space {
-                Some(CompositingSpace::Srgb) => 1,
-                Some(CompositingSpace::Oklab) => 2,
-                None | Some(CompositingSpace::Linear) => 0,
-            };
+            params.backdrop_space = compositing_space_id(space);
             Slot::Destination
         }
     };

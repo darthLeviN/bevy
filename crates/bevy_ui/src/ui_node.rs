@@ -2819,6 +2819,20 @@ impl Default for Outline {
     }
 }
 
+/// Controls whether the UI picking backend can hit this node, independently of
+/// its `Pickable` event and blocking policy.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+#[reflect(Component, Debug, Default, PartialEq, Clone)]
+pub enum UiPointerEvents {
+    /// Use the node's ordinary hit geometry.
+    #[default]
+    Auto,
+    /// Skip the node without blocking hits behind it. Descendants are tested independently.
+    None,
+    /// Use stroke coverage on vector UI nodes that supply a picking mask.
+    Stroke,
+}
+
 /// A single local-space clipping rect.
 #[derive(Copy, Clone, Debug, PartialEq, Reflect)]
 #[reflect(Default, Debug, PartialEq, Clone)]
@@ -2844,6 +2858,13 @@ impl Default for CalculatedClipRect {
 pub enum CalculatedClip {
     /// Clip rects inherited from ancestors.
     Rects(SmallVec<[CalculatedClipRect; 2]>),
+    /// Rectangular clips and intersecting polygon clips in UI world space.
+    Shapes {
+        /// Inherited rectangular clipping regions.
+        rects: SmallVec<[CalculatedClipRect; 2]>,
+        /// For each ancestor shape, the non-overlapping triangles filling it.
+        polygons: Vec<Vec<[Vec2; 3]>>,
+    },
     /// The node and descendants are fully clipped.
     FullyClipped,
 }
@@ -2877,28 +2898,47 @@ impl CalculatedClip {
     #[inline]
     pub fn rects(&self) -> Option<&[CalculatedClipRect]> {
         match self {
-            Self::Rects(rects) => Some(rects),
+            Self::Rects(rects) | Self::Shapes { rects, .. } => Some(rects),
             Self::FullyClipped => None,
         }
     }
 
-    /// Returns true if the point is contained by all inherited clipping rects.
-    #[inline]
-    pub fn contains_point(&self, point: Vec2) -> bool {
+    /// Returns each polygon clip as a union of world-space triangles.
+    pub fn polygons(&self) -> &[Vec<[Vec2; 3]>] {
         match self {
-            Self::Rects(rects) => rects.iter().all(|clip_rect| {
-                clip_rect
-                    .rect
-                    .contains(clip_rect.world_to_clip_local.transform_point2(point))
-            }),
-            Self::FullyClipped => false,
+            Self::Shapes { polygons, .. } => polygons,
+            _ => &[],
         }
+    }
+
+    /// Returns true if the point is contained by all clipping regions.
+    pub fn contains_point(&self, point: Vec2) -> bool {
+        self.rects().is_some_and(|rects| rects.iter().all(|region| {
+            region.rect.contains(region.world_to_clip_local.transform_point2(point))
+        })) && self.polygons().iter().all(|triangles| triangles.iter().any(|[a, b, c]| {
+            let cross = |p: Vec2, q: Vec2| (q - p).perp_dot(point - p);
+            let signs = [cross(*a, *b), cross(*b, *c), cross(*c, *a)];
+            signs.iter().all(|v| *v >= 0.0) || signs.iter().all(|v| *v <= 0.0)
+        }))
+    }
+
+    /// Adds a clipping region filled by non-overlapping world-space triangles.
+    pub fn push_polygon(&mut self, triangles: Vec<[Vec2; 3]>) {
+        if self.is_fully_clipped() { return; }
+        if triangles.is_empty() {
+            *self = Self::FullyClipped;
+            return;
+        }
+        if let Self::Rects(rects) = self {
+            *self = Self::Shapes { rects: core::mem::take(rects), polygons: Vec::new() };
+        }
+        if let Self::Shapes { polygons, .. } = self { polygons.push(triangles); }
     }
 
     /// Adds a clipping rect if this node is not fully clipped.
     #[inline]
     pub fn push_rect(&mut self, rect: Rect, world_to_clip_local: Affine2) {
-        if let Self::Rects(rects) = self {
+        if let Self::Rects(rects) | Self::Shapes { rects, .. } = self {
             rects.push(CalculatedClipRect {
                 rect,
                 world_to_clip_local,
@@ -3403,6 +3443,13 @@ impl From<ShadowStyle> for BoxShadow {
     }
 }
 
+/// Shadows painted inside the UI node's padding box, above its background.
+/// Entries paint back-to-front. Width and offset units match [`BoxShadow`].
+#[derive(Component, Clone, Debug, Default, PartialEq, Reflect, Deref, DerefMut)]
+#[reflect(Component, PartialEq, Default, Clone)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize), reflect(Serialize, Deserialize))]
+pub struct InsetBoxShadow(pub Vec<ShadowStyle>);
+
 /// Ordered render-only filters applied to this node and its UI descendants.
 ///
 /// Filters do not alter layout, visibility propagation, focus, picking, or the
@@ -3425,6 +3472,9 @@ pub struct UiFilter(pub Vec<UiFilterOperation>);
     reflect(Serialize, Deserialize)
 )]
 pub enum UiFilterOperation {
+    /// Multiply the premultiplied color and alpha of the composed subtree once.
+    /// Values are clamped to the range 0 to 1. This does not affect picking.
+    Opacity(f32),
     /// Draw a blurred shadow from the alpha of the filtered subtree, then draw
     /// the subtree over it. The third CSS `drop-shadow()` length is a Gaussian
     /// standard deviation, not a `box-shadow` blur radius.

@@ -1,28 +1,36 @@
 use crate::{
     experimental::{UiChildren, UiRootNodes},
     ui_transform::UiGlobalTransform,
-    CalculatedClip, ComputedNode, Display, FixedNode, Node, OverrideClip,
+    CalculatedClip, ComputedNode, ComputedUiRenderTargetInfo, Display, FixedNode, Node,
+    OverrideClip, UiClipPath, clip_path::polygon_triangles,
 };
 use bevy_ecs::{
     entity::Entity,
     query::Has,
-    system::{Commands, Query},
+    system::{Commands, Query, Res},
 };
+use bevy_math::Vec2;
+use bevy_text::{EmSize, RemSize};
+
+type ClipNodeQuery = (
+    &'static Node,
+    &'static ComputedNode,
+    &'static UiGlobalTransform,
+    Option<&'static mut CalculatedClip>,
+    Has<OverrideClip>,
+    Has<FixedNode>,
+    Option<(&'static UiClipPath, &'static ComputedUiRenderTargetInfo, Option<&'static EmSize>)>,
+);
 
 /// Updates clipping for all nodes
 pub fn update_clipping_system(
     mut commands: Commands,
     root_nodes: UiRootNodes,
-    mut node_query: Query<(
-        &Node,
-        &ComputedNode,
-        &UiGlobalTransform,
-        Option<&mut CalculatedClip>,
-        Has<OverrideClip>,
-        Has<FixedNode>,
-    )>,
+    mut node_query: Query<ClipNodeQuery>,
+    rem_size: Option<Res<RemSize>>,
     ui_children: UiChildren,
 ) {
+    let rem_size = rem_size.as_deref().copied().unwrap_or_default();
     for root_node in root_nodes.iter() {
         update_clipping(
             &mut commands,
@@ -30,6 +38,7 @@ pub fn update_clipping_system(
             &mut node_query,
             root_node,
             None,
+            rem_size,
         );
     }
 }
@@ -37,16 +46,10 @@ pub fn update_clipping_system(
 fn update_clipping(
     commands: &mut Commands,
     ui_children: &UiChildren,
-    node_query: &mut Query<(
-        &Node,
-        &ComputedNode,
-        &UiGlobalTransform,
-        Option<&mut CalculatedClip>,
-        Has<OverrideClip>,
-        Has<FixedNode>,
-    )>,
+    node_query: &mut Query<ClipNodeQuery>,
     entity: Entity,
     mut maybe_inherited_clip: Option<CalculatedClip>,
+    rem_size: RemSize,
 ) {
     let Ok((
         node,
@@ -55,6 +58,7 @@ fn update_clipping(
         maybe_calculated_clip,
         has_override_clip,
         has_fixed_node,
+        clip_path,
     )) = node_query.get_mut(entity)
     else {
         return;
@@ -68,6 +72,30 @@ fn update_clipping(
     // If `display` is None, clip the entire node and all its descendants.
     if node.display == Display::None {
         maybe_inherited_clip = Some(CalculatedClip::FullyClipped);
+    }
+
+    if let Some((path, target, em_size)) = clip_path
+        && !path.points.is_empty()
+        && !maybe_inherited_clip.as_ref().is_some_and(CalculatedClip::is_fully_clipped)
+    {
+        let size = computed_node.size();
+        let physical_size = target.physical_size.as_vec2();
+        let em_size = em_size.copied().unwrap_or_default();
+        let points = path.points.iter().map(|p| {
+            let x = p.x.resolve(target.scale_factor, size.x, physical_size, em_size, rem_size).ok()?;
+            let y = p.y.resolve(target.scale_factor, size.y, physical_size, em_size, rem_size).ok()?;
+            let point = Vec2::new(x, y) - size * 0.5;
+            point.is_finite().then_some(point)
+        }).collect::<Option<Vec<_>>>();
+        let mut triangles = points.map_or_else(Vec::new, |points| polygon_triangles(&points, path.even_odd));
+        for triangle in &mut triangles {
+            *triangle = triangle.map(|point| transform.transform_point2(point));
+        }
+        triangles.retain(|[a, b, c]| {
+            let area = (*b - *a).perp_dot(*c - *a);
+            area.is_finite() && area != 0.0
+        });
+        maybe_inherited_clip.get_or_insert_with(CalculatedClip::default).push_polygon(triangles);
     }
 
     // Update this node's CalculatedClip component
@@ -112,6 +140,7 @@ fn update_clipping(
             node_query,
             child,
             children_clip.clone(),
+            rem_size,
         );
     }
 }

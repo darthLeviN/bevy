@@ -46,4 +46,8 @@ pub struct DeferredUiSize {
     pub width: Option<DeferredLayoutLength>,
     /// Overrides [`Node::height`].
     pub height: Option<DeferredLayoutLength>,
+    /// Overrides [`Node::right`].
+    pub right: Option<DeferredLayoutLength>,
+    /// Overrides [`Node::max_width`].
+    pub max_width: Option<DeferredLayoutLength>,
 }

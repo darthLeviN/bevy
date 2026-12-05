@@ -3,7 +3,7 @@ import bevy_render::view::View;
 import bevy_render::color_operations::linear_to_srgb;
 import bevy_render::globals::Globals;
 import package::ui::{
-    select_corner_radius
+    select_corner_radius, sd_rounded_box
 };
 
 const PI: f32 = 3.14159265358979323846;
@@ -19,6 +19,10 @@ struct BoxShadowVertexOutput {
     @location(3) @interpolate(flat) radius_x: vec4<f32>,
     @location(4) @interpolate(flat) radius_y: vec4<f32>,
     @location(5) @interpolate(flat) blur: f32,
+    @location(6) @interpolate(flat) inset: vec3<f32>,
+    @location(7) @interpolate(flat) bounds: vec2<f32>,
+    @location(8) @interpolate(flat) clip_radius_x: vec4<f32>,
+    @location(9) @interpolate(flat) clip_radius_y: vec4<f32>,
 }
 
 fn gaussian(x: f32, sigma: f32) -> f32 {
@@ -81,6 +85,9 @@ fn vertex(
     @location(5) radius_y: vec4<f32>,
     @location(6) blur: f32,
     @location(7) bounds: vec2<f32>,
+    @location(8) inset: vec3<f32>,
+    @location(9) clip_radius_x: vec4<f32>,
+    @location(10) clip_radius_y: vec4<f32>,
 ) -> BoxShadowVertexOutput {
     var out: BoxShadowVertexOutput;
     out.position = view.clip_from_world * vec4(vertex_position, 1.0);
@@ -90,6 +97,10 @@ fn vertex(
     out.radius_x = radius_x;
     out.radius_y = radius_y;
     out.blur = blur;
+    out.inset = inset;
+    out.bounds = bounds;
+    out.clip_radius_x = clip_radius_x;
+    out.clip_radius_y = clip_radius_y;
     return out;
 }
 
@@ -97,7 +108,23 @@ fn vertex(
 fn fragment(
     in: BoxShadowVertexOutput,
 ) -> @location(0) vec4<f32> {
-    let g = in.color.a * roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, in.point, max(in.blur, 0.01), in.radius_x, in.radius_y);
+    var coverage: f32;
+    if in.inset.z > 0.5 {
+        let clip = clamp(0.5 - sd_rounded_box(in.point, in.bounds, in.clip_radius_x, in.clip_radius_y), 0.0, 1.0);
+        let hole = in.point - in.inset.xy;
+        var hole_coverage = 0.0;
+        if all(in.size > vec2(0.0)) {
+            if in.blur <= 0.01 {
+                hole_coverage = clamp(0.5 - sd_rounded_box(hole, in.size, in.radius_x, in.radius_y), 0.0, 1.0);
+            } else {
+                hole_coverage = roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, hole, in.blur, in.radius_x, in.radius_y);
+            }
+        }
+        coverage = clip * (1.0 - clamp(hole_coverage, 0.0, 1.0));
+    } else {
+        coverage = roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, in.point, max(in.blur, 0.01), in.radius_x, in.radius_y);
+    }
+    let g = in.color.a * coverage;
     @if(SRGB_OUTPUT)
     return vec4(linear_to_srgb(in.color.rgb), g);
     @else

@@ -28,14 +28,14 @@ use bevy_render::{
 use bevy_render::{GpuResourceAppExt, RenderApp, RenderStartup};
 use bevy_shader::{Shader, ShaderDefVal};
 use bevy_ui::{
-    BoxShadow, CalculatedClip, ComputedNode, ComputedStackIndex, ComputedUiRenderTargetInfo,
+    BoxShadow, CalculatedClip, ComputedNode, ComputedStackIndex, ComputedUiRenderTargetInfo, InsetBoxShadow,
     ComputedUiTargetCamera, ResolvedBorderRadius, UiGlobalTransform, Val,
 };
 use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
-    clipping::clip_polygon, BoxShadowSamples, RenderUiSystems, TransparentUi, UiCameraMap,
+    clipping::ClipMesh, BoxShadowSamples, RenderUiSystems, TransparentUi, UiCameraMap,
 };
 
 use super::{stack_z_offsets, UiCameraView, QUAD_VERTEX_POSITIONS};
@@ -95,6 +95,8 @@ struct BoxShadowVertex {
     radius: [[f32; 4]; 2],
     blur: f32,
     bounds: [f32; 2],
+    inset: [f32; 3],
+    clip_radius: [[f32; 4]; 2],
 }
 
 #[derive(Component)]
@@ -173,6 +175,10 @@ impl SpecializedRenderPipeline for BoxShadowPipeline {
                 VertexFormat::Float32,
                 // outer size
                 VertexFormat::Float32x2,
+                // inset x/y offset and whether this is an inset shadow
+                VertexFormat::Float32x3,
+                VertexFormat::Float32x4,
+                VertexFormat::Float32x4,
             ],
         );
         let mut shader_defs = vec![ShaderDefVal::UInt("SHADOW_SAMPLES".into(), key.samples)];
@@ -212,6 +218,7 @@ pub struct ExtractedBoxShadow {
     pub radius: ResolvedBorderRadius,
     pub blur_radius: f32,
     pub size: Vec2,
+    pub inset: Option<(Vec2, ResolvedBorderRadius)>,
 }
 
 /// List of extracted shadows to be sorted and queued for rendering
@@ -236,21 +243,23 @@ pub fn extract_shadows(
                 &ComputedStackIndex,
                 &UiGlobalTransform,
                 &InheritedVisibility,
-                &BoxShadow,
+                Option<&BoxShadow>,
+                Option<&InsetBoxShadow>,
                 Option<&CalculatedClip>,
                 &ComputedUiTargetCamera,
                 &ComputedUiRenderTargetInfo,
             ),
-            Or<(
+            (Or<(With<BoxShadow>, With<InsetBoxShadow>)>, Or<(
                 Changed<ComputedNode>,
                 Changed<ComputedStackIndex>,
                 Changed<UiGlobalTransform>,
                 Changed<InheritedVisibility>,
                 Changed<BoxShadow>,
+                Changed<InsetBoxShadow>,
                 Changed<CalculatedClip>,
                 Changed<ComputedUiTargetCamera>,
                 Changed<ComputedUiRenderTargetInfo>,
-            )>,
+            )>),
         >,
     >,
     unfiltered_box_shadow_query: Extract<
@@ -260,7 +269,8 @@ pub fn extract_shadows(
             &ComputedStackIndex,
             &UiGlobalTransform,
             &InheritedVisibility,
-            &BoxShadow,
+            Option<&BoxShadow>,
+            Option<&InsetBoxShadow>,
             Option<&CalculatedClip>,
             &ComputedUiTargetCamera,
             &ComputedUiRenderTargetInfo,
@@ -273,6 +283,7 @@ pub fn extract_shadows(
         mut removed_ui_global_transform_query,
         mut removed_inherited_visibility_query,
         mut removed_box_shadow_query,
+        mut removed_inset_shadow_query,
         mut removed_calculated_clip_query,
         mut removed_computed_ui_target_camera_query,
         mut removed_computed_ui_render_target_info_query,
@@ -282,6 +293,7 @@ pub fn extract_shadows(
         Extract<RemovedComponents<UiGlobalTransform>>,
         Extract<RemovedComponents<InheritedVisibility>>,
         Extract<RemovedComponents<BoxShadow>>,
+        Extract<RemovedComponents<InsetBoxShadow>>,
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<ComputedUiTargetCamera>>,
         Extract<RemovedComponents<ComputedUiRenderTargetInfo>>,
@@ -292,14 +304,16 @@ pub fn extract_shadows(
 
     let mut mapping = camera_map.get_mapper();
 
-    for (entity, uinode, stack_index, transform, visibility, box_shadow, clip, camera, target) in
+    for (entity, uinode, stack_index, transform, visibility, box_shadow, inset_shadow, clip, camera, target) in
         box_shadow_query.iter().chain(
-            removed_calculated_clip_query
-                .read()
+            removed_calculated_clip_query.read()
+                .chain(removed_box_shadow_query.read())
+                .chain(removed_inset_shadow_query.read())
                 .filter_map(|entity| unfiltered_box_shadow_query.get(entity).ok()),
         )
     {
         let main_entity = MainEntity::from(entity);
+        if !nodes_processed_this_frame.insert(main_entity) { continue; }
 
         // If there were any previous box shadows for this entity, despawn them.
         for (render_entity, _) in extracted_box_shadows
@@ -312,7 +326,9 @@ pub fn extract_shadows(
         }
 
         // Skip if no visible shadows
-        if !visibility.get() || box_shadow.is_empty() || uinode.is_empty() {
+        if !visibility.get() || uinode.is_empty()
+            || (box_shadow.is_none_or(|shadows| shadows.is_empty()) && inset_shadow.is_none_or(|shadows| shadows.is_empty()))
+        {
             continue;
         }
 
@@ -326,7 +342,9 @@ pub fn extract_shadows(
         let ui_physical_viewport_size = target.physical_size().as_vec2();
         let scale_factor = target.scale_factor();
 
-        for drop_shadow in box_shadow.iter() {
+        for (drop_shadow, inset) in box_shadow.into_iter().flat_map(|list| list.iter().map(|shadow| (shadow, false)))
+            .chain(inset_shadow.into_iter().flat_map(|list| list.iter().map(|shadow| (shadow, true))))
+        {
             if drop_shadow.color.is_fully_transparent() {
                 continue;
             }
@@ -354,19 +372,45 @@ pub fn extract_shadows(
                 resolve_val(drop_shadow.y_offset, uinode.size().y, scale_factor),
             );
 
-            let shadow_size = uinode.size() + spread;
-            if shadow_size.cmple(Vec2::ZERO).any() {
+            let mut shadow_size = uinode.size() + spread;
+            if !inset && shadow_size.cmple(Vec2::ZERO).any() {
                 continue;
             }
 
-            nodes_processed_this_frame.insert(main_entity);
-
-            let radius = ResolvedBorderRadius {
+            let mut radius = ResolvedBorderRadius {
                 top_left: uinode.border_radius.top_left * spread_ratio,
                 top_right: uinode.border_radius.top_right * spread_ratio,
                 bottom_left: uinode.border_radius.bottom_left * spread_ratio,
                 bottom_right: uinode.border_radius.bottom_right * spread_ratio,
             };
+
+            let mut shadow_transform = Affine2::from(transform) * Affine2::from_translation(offset);
+            let mut bounds = shadow_size + 6. * blur_radius;
+            let mut inset_params = None;
+            if inset {
+                let padding = uinode.padding_box();
+                bounds = padding.size();
+                if bounds.cmple(Vec2::ZERO).any() { continue; }
+                shadow_transform = Affine2::from(transform) * Affine2::from_translation(padding.center());
+                let border = uinode.border();
+                let radius_after_inset = |corner: Vec2, inset: Vec2, half_size: Vec2| (corner - inset).max(Vec2::ZERO).min(half_size);
+                let outer = uinode.border_radius();
+                let clip_radius = ResolvedBorderRadius {
+                    top_left: radius_after_inset(outer.top_left, border.min_inset, bounds * 0.5),
+                    top_right: radius_after_inset(outer.top_right, vec2(border.max_inset.x, border.min_inset.y), bounds * 0.5),
+                    bottom_right: radius_after_inset(outer.bottom_right, border.max_inset, bounds * 0.5),
+                    bottom_left: radius_after_inset(outer.bottom_left, vec2(border.min_inset.x, border.max_inset.y), bounds * 0.5),
+                };
+                let inset_amount = Vec2::splat(spread_x);
+                shadow_size = (bounds - 2. * inset_amount).max(Vec2::ZERO);
+                radius = ResolvedBorderRadius {
+                    top_left: radius_after_inset(clip_radius.top_left, inset_amount, shadow_size * 0.5),
+                    top_right: radius_after_inset(clip_radius.top_right, inset_amount, shadow_size * 0.5),
+                    bottom_right: radius_after_inset(clip_radius.bottom_right, inset_amount, shadow_size * 0.5),
+                    bottom_left: radius_after_inset(clip_radius.bottom_left, inset_amount, shadow_size * 0.5),
+                };
+                inset_params = Some((offset, clip_radius));
+            }
 
             extracted_box_shadows
                 .box_shadows
@@ -377,13 +421,14 @@ pub fn extract_shadows(
                     commands.spawn_empty().id(),
                     ExtractedBoxShadow {
                         stack_index: stack_index.0,
-                        transform: Affine2::from(transform) * Affine2::from_translation(offset),
+                        transform: shadow_transform,
                         color: drop_shadow.color.into(),
-                        bounds: shadow_size + 6. * blur_radius,
+                        bounds,
                         clip: clip.cloned(),
                         radius,
                         blur_radius,
                         size: shadow_size,
+                        inset: inset_params,
                     },
                 );
         }
@@ -397,7 +442,6 @@ pub fn extract_shadows(
         .chain(removed_computed_stack_index_query.read())
         .chain(removed_ui_global_transform_query.read())
         .chain(removed_inherited_visibility_query.read())
-        .chain(removed_box_shadow_query.read())
         .chain(removed_computed_ui_target_camera_query.read())
         .chain(removed_computed_ui_render_target_info_query.read())
     {
@@ -471,7 +515,9 @@ pub fn queue_shadows(
                 pipeline: *pipeline,
                 entity: (*entity, *main_entity),
                 sort_key: FloatOrd(
-                    extracted_shadow.stack_index as f32 + stack_z_offsets::BOX_SHADOW,
+                    extracted_shadow.stack_index as f32 + if extracted_shadow.inset.is_some() {
+                        stack_z_offsets::INSET_SHADOW
+                    } else { stack_z_offsets::BOX_SHADOW },
                 ),
 
                 batch_range: 0..0,
@@ -541,7 +587,7 @@ pub fn prepare_shadows(
                 ]
                 .map(|pos| pos / box_shadow.bounds);
 
-                let vertices = clip_polygon(
+                let vertices = ClipMesh::new(
                     box_shadow.clip.as_ref(),
                     &[
                         (positions[0], uvs[0]),
@@ -555,7 +601,7 @@ pub fn prepare_shadows(
                     continue;
                 }
 
-                for vertex in &vertices {
+                for vertex in vertices.vertices() {
                     ui_meta.vertices.push(BoxShadowVertex {
                         position: vertex.0.extend(0.).into(),
                         uvs: vertex.1.into(),
@@ -564,16 +610,16 @@ pub fn prepare_shadows(
                         radius: box_shadow.radius.into(),
                         blur: box_shadow.blur_radius,
                         bounds: rect_size.into(),
+                        inset: box_shadow.inset.map_or([0.0; 3], |(offset, _)| [offset.x, offset.y, 1.0]),
+                        clip_radius: box_shadow.inset.map_or([[0.0; 4]; 2], |(_, radius)| radius.into()),
                     });
                 }
 
-                for i in 1..vertices.len() as u32 - 1 {
-                    ui_meta.indices.push(indices_index);
-                    ui_meta.indices.push(indices_index + i);
-                    ui_meta.indices.push(indices_index + i + 1);
+                for index in vertices.indices(indices_index) {
+                    ui_meta.indices.push(index);
                 }
 
-                let index_count = 3 * (vertices.len() as u32 - 2);
+                let index_count = vertices.index_count();
 
                 batches.push((
                     item.entity(),
@@ -584,7 +630,7 @@ pub fn prepare_shadows(
                 ));
 
                 vertices_index += index_count;
-                indices_index += vertices.len() as u32;
+                indices_index += vertices.vertex_count();
 
                 // shadows are sent to the gpu non-batched
                 *ui_phase.items[item_index].batch_range_mut() =

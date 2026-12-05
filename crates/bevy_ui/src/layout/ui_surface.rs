@@ -81,7 +81,7 @@ pub struct UiSurface {
     pub(super) entity_to_taffy: EntityHashMap<LayoutNode>,
     pub(super) taffy: UiTree<NodeMeasure>,
     taffy_children_scratch: Vec<NodeId>,
-    deferred_handles: EntityHashMap<[Option<usize>; 2]>,
+    deferred_handles: EntityHashMap<[Option<usize>; 4]>,
     deferred_values: HashMap<usize, Box<DeferredEntry>>,
     #[cfg(feature = "ghost_nodes")]
     pub(super) dirty_ghost_children_scratch: EntityHashSet,
@@ -149,17 +149,23 @@ impl UiSurface {
         let mut style = convert::from_node(node, layout_context);
         self.clear_deferred_size(entity);
         if let Some(deferred) = deferred {
-            let mut add = |value: &DeferredLayoutLength, dimension: &mut taffy::Dimension| {
+            let mut add = |value: &DeferredLayoutLength| {
                 let entry = Box::new(DeferredEntry { value: value.clone(), context: *layout_context });
                 let handle = core::ptr::from_ref(&*entry).cast::<()>();
-                *dimension = taffy::Dimension::calc(handle);
                 self.deferred_values.insert(handle.addr(), entry);
-                handle.addr()
+                handle
             };
-            let width = deferred.width.as_ref().map(|value| add(value, &mut style.size.width));
-            let height = deferred.height.as_ref().map(|value| add(value, &mut style.size.height));
-            if width.is_some() || height.is_some() {
-                self.deferred_handles.insert(entity, [width, height]);
+            let width = deferred.width.as_ref().map(&mut add);
+            let height = deferred.height.as_ref().map(&mut add);
+            let right = deferred.right.as_ref().map(&mut add);
+            let max_width = deferred.max_width.as_ref().map(&mut add);
+            if let Some(handle) = width { style.size.width = taffy::Dimension::calc(handle); }
+            if let Some(handle) = height { style.size.height = taffy::Dimension::calc(handle); }
+            if let Some(handle) = right { style.inset.right = taffy::LengthPercentageAuto::calc(handle); }
+            if let Some(handle) = max_width { style.max_size.width = taffy::LengthPercentageAuto::calc(handle); }
+            let handles = [width, height, right, max_width].map(|handle| handle.map(|ptr| ptr.addr()));
+            if handles.iter().any(Option::is_some) {
+                self.deferred_handles.insert(entity, handles);
             }
         }
         let taffy = &mut self.taffy;

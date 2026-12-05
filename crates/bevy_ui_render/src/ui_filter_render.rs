@@ -6,21 +6,63 @@ use passes::*;
 
 use core::ops::Range;
 use bevy_camera::CompositingSpace;
-use bevy_asset::{load_embedded_asset, AssetServer, Handle};
+use bevy_asset::{load_embedded_asset, AssetId, AssetServer, Handle};
 use bevy_ecs::{entity::{Entity, EntityHashMap}, prelude::*};
+use bevy_image::Image;
 use bevy_math::{Rect, UVec2, Vec2};
+use bevy_mesh::VertexBufferLayout;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     camera::ExtractedCamera,
+    render_asset::RenderAssets,
     render_phase::{PhaseItem, SortedRenderPhase, ViewSortedRenderPhases},
     render_resource::{binding_types::{texture_2d, uniform_buffer}, *},
     renderer::{RenderContext, RenderDevice, RenderQueue},
-    texture::{CachedTexture, TextureCache},
+    texture::{CachedTexture, GpuImage, TextureCache},
     view::{ExtractedView, ResolvedCompositingSpace, ViewTarget},
 };
 use bevy_shader::Shader;
-use bevy_ui::UiFilterOperation;
-use crate::{ui_filter::FilterPaint, ExtractedUiFilters, TransparentUi, UiViewTarget};
+use bevy_ui::{CalculatedClip, UiFilterOperation};
+use crate::{clipping::ClipMesh, ui_filter::FilterPaint, ExtractedUiFilters, TransparentUi, UiViewTarget};
+
+const FULLSCREEN: [[f32; 2]; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+
+struct EffectVertices {
+    buffer: Buffer,
+    count: u32,
+}
+
+impl EffectVertices {
+    fn new(device: &RenderDevice, vertices: &[[f32; 2]]) -> Self {
+        Self {
+            buffer: device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("ui_filter_vertices"),
+                contents: bytemuck::cast_slice(vertices),
+                usage: BufferUsages::VERTEX,
+            }),
+            count: vertices.len() as u32,
+        }
+    }
+}
+
+fn composite_clip(clip: &CalculatedClip, viewport_origin: Vec2, area: Rect, size: UVec2)
+    -> (Rect, Vec<[f32; 2]>)
+{
+    let quad = [area.min, Vec2::new(area.max.x, area.min.y), area.max, Vec2::new(area.min.x, area.max.y)]
+        .map(|position| (position - viewport_origin, ()));
+    let mesh = ClipMesh::new(Some(clip), &quad, |(), (), _| ());
+    let mut bounds = Rect::EMPTY;
+    for &(local, ()) in mesh.vertices() {
+        let position = local + viewport_origin;
+        bounds.min = bounds.min.min(position);
+        bounds.max = bounds.max.max(position);
+    }
+    let vertices = mesh.triangles().map(|(local, ())| {
+        let ndc = (local + viewport_origin) * 2.0 / size.as_vec2() - Vec2::ONE;
+        [ndc.x, -ndc.y]
+    }).collect();
+    (bounds, vertices)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Step {
@@ -69,13 +111,15 @@ fn depth(steps: &[Step]) -> usize {
 pub(crate) struct FilterPipeline {
     shader: Handle<Shader>,
     layout: BindGroupLayoutDescriptor,
+    fullscreen: EffectVertices,
 
-    pipelines: HashMap<TextureFormat, CachedRenderPipelineId>,
+    pipelines: HashMap<(TextureFormat, bool), CachedRenderPipelineId>,
 }
 
 pub(crate) fn init_filter_pipeline(
     mut commands: Commands,
     assets: Res<AssetServer>,
+    device: Res<RenderDevice>,
 ) {
     commands.insert_resource(FilterPipeline {
         shader: load_embedded_asset!(assets.as_ref(), "ui_filter.wgsl"),
@@ -86,6 +130,7 @@ pub(crate) fn init_filter_pipeline(
                           texture_2d(TextureSampleType::Float { filterable: false }), uniform_buffer::<Params>(false)),
         )),
 
+        fullscreen: EffectVertices::new(&device, &FULLSCREEN),
         pipelines: HashMap::default(),
     });
 }
@@ -100,6 +145,8 @@ struct Layer {
 #[derive(Default)]
 struct Tasks {
     groups: HashMap<usize, Vec<ShadowPasses>>,
+    image_masks: HashMap<usize, ImageMaskPass>,
+    clips: HashMap<usize, Vec<[f32; 2]>>,
     mask_size: UVec2,
     chain_length: usize,
 }
@@ -115,8 +162,28 @@ impl Tasks {
         size: UVec2,
         viewport: Rect,
         space: Option<CompositingSpace>,
+        image_size: &impl Fn(AssetId<Image>) -> Option<UVec2>,
         draw_bounds: &impl Fn(usize) -> Option<Rect>,
     ) -> Rect {
+        let layer = &filters.groups[group];
+        let target = Rect::from_corners(Vec2::ZERO, size.as_vec2());
+        let area = viewport.intersect(target);
+        if area.is_empty() { return Rect::EMPTY; }
+        let shape = layer.clip.as_ref().map(|clip| composite_clip(clip, viewport.min, area, size));
+        let clip = shape.as_ref().map_or(area, |(bounds, _)| *bounds);
+        if clip.is_empty() { return Rect::EMPTY; }
+        let mask = if let Some(mask) = layer.mask {
+            let Some(pass) = image_size(mask.image).and_then(|size| image_mask_pass(
+                mask, size, layer.scale_factor, viewport, clip,
+                !layer.operations.is_empty() || space == Some(CompositingSpace::Srgb), space,
+            )) else {
+                // A mask that cannot yet be sampled is transparent, not absent.
+                return Rect::EMPTY;
+            };
+            Some(pass)
+        } else {
+            None
+        };
         let mut bounds = Rect::EMPTY;
         for child in children {
             match child {
@@ -133,21 +200,16 @@ impl Tasks {
                     // Nested layers use the same encoded representation as their parent
                     // only for the explicitly resolved sRGB UI path.
                     let nested_space = (space == Some(CompositingSpace::Srgb)).then_some(CompositingSpace::Srgb);
-                    let rect = self.prepare_group(*group, children, filters, size, viewport, nested_space, draw_bounds);
+                    let rect = self.prepare_group(*group, children, filters, size, viewport, nested_space, image_size, draw_bounds);
                     if !rect.is_empty() { bounds = bounds.union(rect); }
                 }
             }
         }
         if bounds.is_empty() { return Rect::EMPTY; }
 
-        let layer = &filters.groups[group];
-        let clip = layer.clip.map_or(viewport, |clip| Rect {
-            min: clip.min + viewport.min, max: clip.max + viewport.min,
-        }.intersect(viewport));
         let mut operations = Vec::with_capacity(layer.operations.len());
-        let target = Rect::from_corners(Vec2::ZERO, size.as_vec2());
         for (index, &operation) in layer.operations.iter().enumerate() {
-            let output = if index + 1 == layer.operations.len() {
+            let output = if index + 1 == layer.operations.len() && mask.is_none() {
                 ShadowTarget::Backdrop { clip, space }
             } else {
                 ShadowTarget::Intermediate
@@ -159,25 +221,37 @@ impl Tasks {
                     self.mask_size = self.mask_size.max(pass.size);
                 }
             }
-            let UiFilterOperation::DropShadow { blur_radius, offset, .. } = operation;
             operations.push(passes);
-            let sigma = css_drop_shadow_sigma(blur_radius, layer.scale_factor);
-            bounds = bounds.union(shadow_rect(bounds, sigma, offset * layer.scale_factor)).intersect(target);
+            if let UiFilterOperation::DropShadow { blur_radius, offset, .. } = operation {
+                let sigma = css_drop_shadow_sigma(blur_radius, layer.scale_factor);
+                bounds = bounds.union(shadow_rect(bounds, sigma, offset * layer.scale_factor)).intersect(target);
+            }
         }
-        self.chain_length = self.chain_length.max(operations.len());
+        self.chain_length = self.chain_length.max(operations.len() + usize::from(mask.is_some()));
         self.groups.insert(group, operations);
+        if let Some((_, vertices)) = shape {
+            self.clips.insert(group, vertices);
+        }
+        if let Some(mask) = mask {
+            let [x, y, width, height] = mask.scissor;
+            bounds = bounds.intersect(Rect::new(x as f32, y as f32, (x + width) as f32, (y + height) as f32));
+            self.image_masks.insert(group, mask);
+        }
         bounds.intersect(clip)
     }
 }
 
 struct PreparedView {
+    size: UVec2,
     steps: Vec<Step>,
     tasks: Tasks,
+    clips: HashMap<usize, EffectVertices>,
     layers: Vec<Layer>,
     masks: Option<[CachedTexture; 2]>,
     outputs: Vec<CachedTexture>,
     css_pipeline: CachedRenderPipelineId,
     target_pipeline: CachedRenderPipelineId,
+    mask_pipeline: Option<CachedRenderPipelineId>,
 }
 
 #[derive(Resource, Default)]
@@ -191,6 +265,7 @@ pub(crate) fn prepare_filters(
     views: Query<(Entity, &ExtractedView, &UiViewTarget)>,
     targets: Query<(&ViewTarget, Option<&ResolvedCompositingSpace>)>,
     device: Res<RenderDevice>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
     cache: Res<PipelineCache>,
     mut textures: ResMut<TextureCache>,
     mut pipeline: ResMut<FilterPipeline>,
@@ -206,26 +281,35 @@ pub(crate) fn prepare_filters(
         let format = target.main_texture_format();
         let shader = pipeline.shader.clone();
         let layout = pipeline.layout.clone();
-        let mut get_pipeline = |format| *pipeline.pipelines.entry(format).or_insert_with(|| cache.queue_render_pipeline(RenderPipelineDescriptor {
+        let mut get_pipeline = |format, blend: bool| *pipeline.pipelines.entry((format, blend)).or_insert_with(|| cache.queue_render_pipeline(RenderPipelineDescriptor {
             label: Some("ui_subtree_filter".into()),
             layout: vec![layout.clone()],
-            vertex: VertexState { shader: shader.clone(), entry_point: Some("vertex".into()), ..Default::default() },
+            vertex: VertexState {
+                shader: shader.clone(), entry_point: Some("vertex".into()),
+                buffers: vec![VertexBufferLayout::from_vertex_formats(VertexStepMode::Vertex, vec![VertexFormat::Float32x2])],
+                ..Default::default()
+            },
             fragment: Some(FragmentState {
                 shader: shader.clone(), entry_point: Some("fragment".into()),
-                targets: vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })],
+                targets: vec![Some(ColorTargetState {
+                    format,
+                    blend: blend.then_some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
                 ..Default::default()
             }),
             ..Default::default()
         }));
-        let css_pipeline = get_pipeline(CSS_FORMAT);
-        let target_pipeline = get_pipeline(format);
+        let css_pipeline = get_pipeline(CSS_FORMAT, false);
+        let target_pipeline = get_pipeline(format, false);
         let size = UVec2::new(target.main_texture().width(), target.main_texture().height());
         let origin = Vec2::new(view.viewport.x as f32, view.viewport.y as f32);
         let viewport = Rect::from_corners(origin, origin + Vec2::new(view.viewport.z as f32, view.viewport.w as f32));
         let mut tasks = Tasks::default();
+        let image_size = |id| gpu_images.get(id).map(|image| UVec2::new(image.texture.width(), image.texture.height()));
         for step in &steps {
             if let Step::Filter { group, children } = step {
-                tasks.prepare_group(*group, children, &filters, size, viewport, ResolvedCompositingSpace::space(space), &|index| {
+                tasks.prepare_group(*group, children, &filters, size, viewport, ResolvedCompositingSpace::space(space), &image_size, &|index| {
                     let (_, item) = phase.items.get_index(index)?;
                     paint.bounds(item.main_entity(), item.entity())
                 });
@@ -245,7 +329,9 @@ pub(crate) fn prepare_filters(
         // results can therefore be reused even across different nesting levels.
         let masks = (tasks.mask_size != UVec2::ZERO).then(|| core::array::from_fn(|_| allocate(CSS_FORMAT, tasks.mask_size)));
         let outputs = (0..tasks.chain_length.saturating_sub(1).min(2)).map(|_| allocate(CSS_FORMAT, size)).collect();
-        prepared.0.insert(entity, PreparedView { steps, tasks, layers, masks, outputs, css_pipeline, target_pipeline });
+        let mask_pipeline = (!tasks.image_masks.is_empty()).then(|| get_pipeline(format, true));
+        let clips = tasks.clips.drain().map(|(group, vertices)| (group, EffectVertices::new(&device, &vertices))).collect();
+        prepared.0.insert(entity, PreparedView { size, steps, tasks, clips, layers, masks, outputs, css_pipeline, target_pipeline, mask_pipeline });
     }
 }
 
@@ -285,8 +371,10 @@ struct Renderer<'a> {
 
     prepared: &'a PreparedView,
     settings: &'a FilterPipeline,
-    css_pipeline: &'a RenderPipeline,
-    target_pipeline: &'a RenderPipeline,
+    css_pipeline: Option<&'a RenderPipeline>,
+    target_pipeline: Option<&'a RenderPipeline>,
+    mask_pipeline: Option<&'a RenderPipeline>,
+    images: &'a RenderAssets<GpuImage>,
     cache: &'a PipelineCache,
     device: &'a RenderDevice,
     queue: &'a RenderQueue,
@@ -294,21 +382,42 @@ struct Renderer<'a> {
 
 impl Renderer<'_> {
     fn effect(&self, ctx: &mut RenderContext, inputs: [&TextureView; 3],
-        target: &TextureView, size: UVec2, params: Params, pipeline: &RenderPipeline) {
-        let mut uniform = UniformBuffer::from(params);
-        uniform.write_buffer(self.device, self.queue);
-        let bind_group = self.device.create_bind_group("ui_filter", &self.cache.get_bind_group_layout(&self.settings.layout),
-            &BindGroupEntries::sequential((inputs[0], inputs[1], inputs[2], uniform.binding().unwrap())));
+        target: &TextureView, size: UVec2, params: Params, pipeline: &RenderPipeline, scissor: Option<[u32; 4]>,
+        clip: Option<&EffectVertices>) {
+        let layout = self.cache.get_bind_group_layout(&self.settings.layout);
+        let bind = |params| {
+            let mut uniform = UniformBuffer::from(params);
+            uniform.write_buffer(self.device, self.queue);
+            self.device.create_bind_group("ui_filter", &layout,
+                &BindGroupEntries::sequential((inputs[0], inputs[1], inputs[2], uniform.binding().unwrap())))
+        };
+        let bind_group = bind(params);
         let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
             label: Some("ui_filter_effect"),
             color_attachments: &[Some(RenderPassColorAttachment { view: target, depth_slice: None, resolve_target: None,
-                ops: Operations { load: LoadOp::Clear(bevy_color::LinearRgba::NONE.into()), store: StoreOp::Store } })],
+                ops: Operations {
+                    load: if scissor.is_some() { LoadOp::Load } else { LoadOp::Clear(bevy_color::LinearRgba::NONE.into()) },
+                    store: StoreOp::Store,
+                } })],
             depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
         pass.set_viewport(0., 0., size.x as f32, size.y as f32, 0., 1.);
+        if let Some([x, y, width, height]) = scissor {
+            pass.set_scissor_rect(x, y, width, height);
+        }
+        // A clipped backdrop composite writes to the alternate target. Copy the
+        // old target first; the effect draw then touches only the clip geometry.
+        if clip.is_some() && scissor.is_none() {
+            let backdrop = bind(Params::copy_backdrop());
+            pass.set_bind_group(0, &backdrop, &[]);
+            pass.set_vertex_buffer(0, *self.settings.fullscreen.buffer.slice(..));
+            pass.draw(0..self.settings.fullscreen.count, 0..1);
+        }
+        let vertices = clip.unwrap_or(&self.settings.fullscreen);
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        pass.set_vertex_buffer(0, *vertices.buffer.slice(..));
+        pass.draw(0..vertices.count, 0..1);
     }
 
     fn clear(&self, ctx: &mut RenderContext, target: &TextureView) {
@@ -337,6 +446,20 @@ impl Renderer<'_> {
                 }
                 Step::Filter { group, children } => {
                     let Some(tasks) = self.prepared.tasks.groups.get(group) else { continue };
+                    let mask = if let Some(mask) = self.prepared.tasks.image_masks.get(group) {
+                        let (Some(image), Some(pipeline)) = (self.images.get(mask.image), self.mask_pipeline) else { continue };
+                        Some((mask, image, pipeline))
+                    } else {
+                        None
+                    };
+                    if !tasks.is_empty() && (self.css_pipeline.is_none() || (mask.is_none() && self.target_pipeline.is_none())) {
+                        // Keep rendering unmasked subtrees while a filter pipeline is compiling.
+                        // A masked group must never flash its unmasked paint instead.
+                        if mask.is_none() {
+                            self.render(ctx, children, target, level + 1);
+                        }
+                        continue;
+                    }
                     let layer = &self.prepared.layers[level];
                     let mut capture = Surface::Layer {
                         current: &layer.source.default_view,
@@ -344,7 +467,13 @@ impl Renderer<'_> {
                     };
                     self.clear(ctx, capture.current());
                     self.render(ctx, children, &mut capture, level + 1);
-                    let (backdrop, destination) = target.composite_views();
+                    let (backdrop, destination) = if mask.is_some() {
+                        // Intermediate effects don't sample a backdrop. The final mask pass
+                        // blends only the masked rectangle into the existing target.
+                        (capture.current(), capture.current())
+                    } else {
+                        target.composite_views()
+                    };
                     for (i, passes) in tasks.iter().enumerate() {
                         let view = |slot| match slot {
                             Slot::Source if i == 0 => capture.current(),
@@ -355,10 +484,20 @@ impl Renderer<'_> {
                                 .expect("blur tasks have mask storage")[usize::from(slot == Slot::Mask1)].default_view,
                         };
                         for pass in passes {
-                            let pipeline = if pass.target == Slot::Destination { self.target_pipeline } else { self.css_pipeline };
+                            let pipeline = if pass.target == Slot::Destination { self.target_pipeline } else { self.css_pipeline }.unwrap();
                             self.effect(ctx, [view(pass.source), view(pass.secondary), backdrop], view(pass.target),
-                                pass.size, pass.params, pipeline);
+                                pass.size, pass.params, pipeline, None,
+                                if pass.target == Slot::Destination { self.prepared.clips.get(group) } else { None });
                         }
+                    }
+                    if let Some((mask, image, pipeline)) = mask {
+                        let source = if tasks.is_empty() {
+                            capture.current()
+                        } else {
+                            &self.prepared.outputs[(tasks.len() - 1) % 2].default_view
+                        };
+                        self.effect(ctx, [source, &image.texture_view, source], target.current(), self.prepared.size,
+                            mask.params, pipeline, Some(mask.scissor), self.prepared.clips.get(group));
                     }
                 }
             }
@@ -366,15 +505,15 @@ impl Renderer<'_> {
     }
 }
 
-
-/// Returns false while the filter shader is pending, leaving normal UI rendering
-/// available. All GPU resources and extra passes live exclusively in the renderer.
+/// Returns whether the view uses subtree effects. All GPU resources and extra
+/// passes live exclusively in the renderer.
 pub(crate) fn render_filters(world: &World, view: Entity, phase: &SortedRenderPhase<TransparentUi>,
     camera: &ExtractedCamera, target: &ViewTarget, ctx: &mut RenderContext) -> bool {
     let Some(prepared) = world.get_resource::<PreparedFilters>().and_then(|prepared| prepared.0.get(&view)) else { return false; };
     let cache = world.resource::<PipelineCache>();
-    let (Some(css_pipeline), Some(target_pipeline)) = (cache.get_render_pipeline(prepared.css_pipeline),
-        cache.get_render_pipeline(prepared.target_pipeline)) else { return false; };
+    let css_pipeline = cache.get_render_pipeline(prepared.css_pipeline);
+    let target_pipeline = cache.get_render_pipeline(prepared.target_pipeline);
+    let mask_pipeline = prepared.mask_pipeline.and_then(|id| cache.get_render_pipeline(id));
     let attachment = target.get_unsampled_color_attachment();
     if matches!(attachment.ops.load, LoadOp::Clear(_)) {
         let _clear = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
@@ -383,7 +522,8 @@ pub(crate) fn render_filters(world: &World, view: Entity, phase: &SortedRenderPh
         });
     }
     Renderer { world, view, phase, camera, prepared,
-        settings: world.resource::<FilterPipeline>(), css_pipeline, target_pipeline, cache,
+        settings: world.resource::<FilterPipeline>(), css_pipeline, target_pipeline, mask_pipeline, cache,
+        images: world.resource::<RenderAssets<GpuImage>>(),
         device: world.resource::<RenderDevice>(), queue: world.resource::<RenderQueue>(),
     }.render(ctx, &prepared.steps, &mut Surface::View(target), 0);
     true
@@ -402,7 +542,7 @@ mod tests {
     fn entity(id: u32) -> Entity { Entity::from_raw_u32(id).unwrap() }
     fn group(root: u32, members: &[u32]) -> UiFilterGroup {
         UiFilterGroup { root: entity(root), members: members.iter().map(|id| entity(*id)).collect(),
-            operations: vec![UiFilterOperation::default()], scale_factor: 1.0, clip: None }
+            operations: vec![UiFilterOperation::default()], scale_factor: 1.0, clip: None, mask: None }
     }
     #[test]
     fn filter_layers_follow_resolved_srgb_space_including_nested_groups() {
@@ -419,7 +559,7 @@ mod tests {
             let mut tasks = Tasks::default();
             let viewport = Rect::new(0., 0., 100., 100.);
             tasks.prepare_group(*group, children, &filters, UVec2::splat(100), viewport, space,
-                &|_| Some(Rect::new(10., 10., 20., 20.)));
+                &|_| None, &|_| Some(Rect::new(10., 10., 20., 20.)));
             let outer = &tasks.groups[&0];
             assert_eq!(outer[0].last().unwrap().params.source_space, expected_source);
             assert_eq!(outer[1].last().unwrap().params.source_space, 1);
@@ -428,6 +568,51 @@ mod tests {
             let nested = &tasks.groups[&1][0];
             assert_eq!(nested.last().unwrap().params.source_space, expected_source);
             assert_eq!(nested.last().unwrap().params.backdrop_space, expected_nested_backdrop);
+        }
+    }
+
+    #[test]
+    fn opacity_is_one_composite_pass_after_nested_content_and_shadow() {
+        let mut outer = group(1, &[1, 2, 3]);
+        outer.operations = vec![UiFilterOperation::default(), UiFilterOperation::Opacity(0.5)];
+        let mut inner = group(2, &[2, 3]);
+        inner.operations = vec![UiFilterOperation::Opacity(0.25)];
+        let filters = ExtractedUiFilters { groups: vec![outer, inner] };
+        let steps = plan(&[entity(1), entity(2), entity(3)], &filters, None);
+        let [Step::Filter { group, children }] = steps.as_slice() else { panic!("missing outer group") };
+        assert_eq!(children, &vec![Step::Draw(0..1), Step::Filter { group: 1, children: vec![Step::Draw(1..3)] }]);
+        let mut tasks = Tasks::default();
+        let viewport = Rect::new(0., 0., 100., 100.);
+        tasks.prepare_group(*group, children, &filters, UVec2::splat(100), viewport,
+            Some(CompositingSpace::Srgb), &|_| None, &|_| Some(Rect::new(10., 10., 20., 20.)));
+        let inner = &tasks.groups[&1][0];
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].params.mode, 5);
+        assert_eq!(inner[0].params.color.w, 0.25);
+        let outer = &tasks.groups[&0];
+        assert!(outer[0].last().unwrap().target == Slot::Output);
+        assert_eq!(outer[1].len(), 1);
+        assert!(outer[1][0].target == Slot::Destination);
+        assert_eq!(outer[1][0].params.mode, 5);
+        assert_eq!(outer[1][0].params.color.w, 0.5);
+    }
+
+    #[test]
+    fn opacity_clamps_and_intermediate_pass_keeps_bounds() {
+        for (opacity, expected) in [(-1., 0.), (0., 0.), (1., 1.), (2., 1.), (f32::NAN, 1.)] {
+            let mut filter = group(1, &[1]);
+            filter.operations = vec![UiFilterOperation::Opacity(opacity), UiFilterOperation::Opacity(1.)];
+            let filters = ExtractedUiFilters { groups: vec![filter] };
+            let mut tasks = Tasks::default();
+            let bounds = Rect::new(10., 10., 20., 20.);
+            let coverage = tasks.prepare_group(0, &[Step::Draw(0..1)], &filters, UVec2::splat(100),
+                Rect::new(0., 0., 100., 100.), None, &|_| None, &|_| Some(bounds));
+            assert_eq!(coverage, bounds);
+            let pass = &tasks.groups[&0][0][0];
+            assert_eq!(pass.params.mode, 4);
+            assert_eq!(pass.params.color.w, expected);
+            assert!(pass.target == Slot::Output);
+            assert_eq!(tasks.mask_size, UVec2::ZERO);
         }
     }
 
@@ -451,7 +636,7 @@ mod tests {
         let size = UVec2::splat(500);
         let viewport = Rect::new(13., 11., 413., 411.);
         let mut tasks = Tasks::default();
-        let coverage = tasks.prepare_group(*group, children, &filters, size, viewport, None, &|_| {
+        let coverage = tasks.prepare_group(*group, children, &filters, size, viewport, None, &|_| None, &|_| {
             Some(Rect::new(20., 20., 120., 120.))
         });
         assert_eq!(tasks.mask_size, UVec2::splat(66));
@@ -460,7 +645,7 @@ mod tests {
 
         // Only an actual draw with unknown geometry falls back to the viewport.
         let mut tasks = Tasks::default();
-        assert_eq!(tasks.prepare_group(*group, children, &filters, size, viewport, None, &|_| None), viewport);
+        assert_eq!(tasks.prepare_group(*group, children, &filters, size, viewport, None, &|_| None, &|_| None), viewport);
         assert_eq!(tasks.mask_size, UVec2::splat(216));
     }
 

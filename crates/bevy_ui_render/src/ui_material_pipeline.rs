@@ -1,4 +1,4 @@
-use crate::clipping::clip_polygon;
+use crate::clipping::ClipMesh;
 use crate::ui_material::{MaterialNode, UiMaterial, UiMaterialKey};
 use crate::*;
 use bevy_asset::*;
@@ -586,35 +586,29 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
                         (positions[3], uvs[3]),
                     ];
                     let clipped_polygon =
-                        clip_polygon(extracted_uinode.clip.as_ref(), &polygon, Vec2::lerp);
+                        ClipMesh::new(extracted_uinode.clip.as_ref(), &polygon, Vec2::lerp);
                     if clipped_polygon.is_empty() {
                         batch_shader_handle = None;
                         batch_main_entity = None;
                         continue;
                     }
 
-                    for i in 1..clipped_polygon.len() - 1 {
-                        for vertex in [
-                            clipped_polygon[0],
-                            clipped_polygon[i],
-                            clipped_polygon[i + 1],
-                        ] {
-                            ui_meta.vertices.push(UiMaterialVertex {
-                                position: vertex.0.extend(1.0).into(),
-                                uv: vertex.1.into(),
-                                size: extracted_uinode.rect.size().into(),
-                                radius: extracted_uinode.border_radius,
-                                border: [
-                                    extracted_uinode.border.min_inset.x,
-                                    extracted_uinode.border.min_inset.y,
-                                    extracted_uinode.border.max_inset.x,
-                                    extracted_uinode.border.max_inset.y,
-                                ],
-                            });
-                        }
+                    for vertex in clipped_polygon.triangles() {
+                        ui_meta.vertices.push(UiMaterialVertex {
+                            position: vertex.0.extend(1.0).into(),
+                            uv: vertex.1.into(),
+                            size: extracted_uinode.rect.size().into(),
+                            radius: extracted_uinode.border_radius,
+                            border: [
+                                extracted_uinode.border.min_inset.x,
+                                extracted_uinode.border.min_inset.y,
+                                extracted_uinode.border.max_inset.x,
+                                extracted_uinode.border.max_inset.y,
+                            ],
+                        });
                     }
 
-                    index += 3 * (clipped_polygon.len() as u32 - 2);
+                    index += clipped_polygon.index_count();
                     existing_batch.unwrap().1.range.end = index;
                     ui_phase.items[batch_item_index].batch_range_mut().end += 1;
                     batch_main_entity = Some(main_entity);

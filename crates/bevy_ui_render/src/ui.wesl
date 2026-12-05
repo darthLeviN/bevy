@@ -15,6 +15,7 @@ const INVERT: u32 = 4096u;
 const GLYPH_ALPHA_MASK: u32 = 8192u;
 const TRIANGLE: u32 = 16384u;
 const TRIANGLE_DOWN: u32 = 32768u;
+const DASHED_OUTLINE: u32 = 65536u;
 
 
 fn enabled(flags: u32, mask: u32) -> bool {
@@ -370,10 +371,50 @@ fn border_and_fill_coverage(point: vec2<f32>, outer_box: RoundedBoxGeometry,
     return vec2(outer, max(outer + outside_inner - 1.0, 0.0));
 }
 
+// Approximate each elliptical quarter arc by its mean-radius length. The phase
+// is continuous across corners and straight sides, including nonuniform radii.
+fn outline_perimeter_position(point: vec2<f32>, size: vec2<f32>, rx: vec4<f32>, ry: vec4<f32>, width: f32) -> f32 {
+    let half_size = max(size * 0.5 - vec2(width * 0.5), vec2(0.0));
+    let x = max(rx - vec4(width * 0.5), vec4(0.0));
+    let y = max(ry - vec4(width * 0.5), vec4(0.0));
+    let arc = 0.78539816339 * (x + y);
+    let top = max(0.0, 2.0 * half_size.x - x.x - x.y);
+    let right = max(0.0, 2.0 * half_size.y - y.y - y.z);
+    let bottom = max(0.0, 2.0 * half_size.x - x.z - x.w);
+    let p = clamp(point, -half_size, half_size);
+    if p.x >= half_size.x - x.y && p.y <= -half_size.y + y.y && x.y > 0.0 && y.y > 0.0 {
+        let q = (p - vec2(half_size.x - x.y, -half_size.y + y.y)) / vec2(x.y, y.y);
+        return top + arc.y * clamp(atan2(q.x, -q.y) / 1.57079632679, 0.0, 1.0);
+    }
+    if p.x >= half_size.x - x.z && p.y >= half_size.y - y.z && x.z > 0.0 && y.z > 0.0 {
+        let q = (p - vec2(half_size.x - x.z, half_size.y - y.z)) / vec2(x.z, y.z);
+        return top + arc.y + right + arc.z * clamp(atan2(q.y, q.x) / 1.57079632679, 0.0, 1.0);
+    }
+    if p.x <= -half_size.x + x.w && p.y >= half_size.y - y.w && x.w > 0.0 && y.w > 0.0 {
+        let q = (p - vec2(-half_size.x + x.w, half_size.y - y.w)) / vec2(x.w, y.w);
+        return top + arc.y + right + arc.z + bottom + arc.w * clamp(atan2(-q.x, q.y) / 1.57079632679, 0.0, 1.0);
+    }
+    if p.x <= -half_size.x + x.x && p.y <= -half_size.y + y.x && x.x > 0.0 && y.x > 0.0 {
+        let q = (p - vec2(-half_size.x + x.x, -half_size.y + y.x)) / vec2(x.x, y.x);
+        return top + arc.y + right + arc.z + bottom + arc.w + max(0.0, 2.0 * half_size.y - y.w - y.x) + arc.x * clamp(atan2(-q.y, -q.x) / 1.57079632679, 0.0, 1.0);
+    }
+    let edge = half_size - abs(p);
+    if edge.y <= edge.x {
+        if p.y < 0.0 { return clamp(p.x + half_size.x - x.x, 0.0, top); }
+        return top + arc.y + right + arc.z + clamp(half_size.x - x.z - p.x, 0.0, bottom);
+    }
+    if p.x > 0.0 { return top + arc.y + clamp(p.y + half_size.y - y.y, 0.0, right); }
+    return top + arc.y + right + arc.z + bottom + arc.w + clamp(half_size.y - y.w - p.y, 0.0, max(0.0, 2.0 * half_size.y - y.w - y.x));
+}
+
 fn draw_uinode(color: vec4<f32>, point: vec2<f32>, size: vec2<f32>, radius_x: vec4<f32>,
                radius_y: vec4<f32>, border: vec4<f32>, flags: u32, pixel_steps: vec4<f32>) -> vec4<f32> {
     let coverage = ui_node_coverages(point, size, radius_x, radius_y, border, flags, pixel_steps).y;
-    let masked = enabled(flags, BORDER_ANY) && !nearest_border_active(point, size, border, flags);
+    var masked = enabled(flags, BORDER_ANY) && !nearest_border_active(point, size, border, flags);
+    if enabled(flags, DASHED_OUTLINE) && border.x > 0.0 {
+        let phase = outline_perimeter_position(point, size, radius_x, radius_y, border.x);
+        masked = masked || (phase % (6.0 * border.x) >= 3.0 * border.x);
+    }
     return vec4(color.rgb, select(saturate(color.a * coverage), 0.0, masked));
 }
 
