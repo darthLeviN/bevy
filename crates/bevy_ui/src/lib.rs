@@ -52,7 +52,7 @@ pub use interaction_states::{
 pub use layout::*;
 pub use measurement::*;
 pub use outline_style::OutlineStyle;
-pub use ui_mask::{UiMask, UiMaskPosition, UiMaskSize};
+pub use ui_mask::{UiMask, UiMaskPosition, UiMaskRaster, UiMaskSize};
 pub use ui_node::*;
 pub use clip_path::UiClipPath;
 pub use ui_opacity::UiOpacity;
@@ -128,9 +128,9 @@ pub enum UiSystems {
     ///
     /// Runs in [`PostUpdate`].
     PostLayout,
-    /// After this label, the [`UiStack`] resource has been updated.
+    /// After this label, the [`UiStack`] resource reflects this frame's layout and hierarchy.
     ///
-    /// Runs in [`PostUpdate`].
+    /// Runs in [`PostUpdate`] after [`UiSystems::PostLayout`].
     Stack,
 }
 
@@ -177,6 +177,7 @@ impl Plugin for UiPlugin {
                 )
                     .chain_weak(),
             )
+            .configure_sets(PostUpdate, UiSystems::Stack.after(UiSystems::PostLayout))
             .configure_sets(
                 PostUpdate,
                 PropagateSet::<ComputedUiTargetCamera>::default().in_set(UiSystems::Propagate),

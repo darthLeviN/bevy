@@ -5,7 +5,7 @@ use bevy_camera::CompositingSpace;
 use bevy_image::Image;
 use bevy_math::{Rect, UVec2, Vec2, Vec3, Vec4};
 use bevy_render::render_resource::ShaderType;
-use bevy_ui::{BackgroundRepeat, UiFilterOperation, UiMaskSize};
+use bevy_ui::{BackgroundRepeat, UiFilterOperation};
 
 use crate::ui_filter::ExtractedUiMask;
 use smallvec::SmallVec;
@@ -77,6 +77,11 @@ pub(super) struct Params {
 }
 
 impl Params {
+    #[cfg(test)]
+    pub(super) fn tile(&self) -> Vec2 {
+        self.scale.recip()
+    }
+
     pub(super) fn copy_backdrop() -> Self {
         Self { mode: 7, ..Default::default() }
     }
@@ -106,14 +111,7 @@ pub(super) fn image_mask_pass(
         return None;
     }
 
-    let intrinsic = intrinsic_size.as_vec2();
-    let fit = mask.box_size / intrinsic;
-    let scale = match mask.size {
-        UiMaskSize::Auto => scale_factor,
-        UiMaskSize::Contain => fit.min_element(),
-        UiMaskSize::Cover => fit.max_element(),
-    };
-    let tile = intrinsic * scale;
+    let tile = mask.size.physical_tile_size(intrinsic_size.as_vec2(), mask.box_size, scale_factor);
     let inverse = mask.transform.inverse();
     if !inverse.is_finite() || !tile.is_finite() || tile.min_element() <= 0.0 {
         return None;

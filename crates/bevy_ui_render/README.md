@@ -62,7 +62,9 @@ its filters. A `None` image disables masking; a requested image that is not read
 makes the subtree transparent. The mask is positioned and clipped in the node's
 transformed border box. Image RGB is ignored. The renderer blends the masked
 capture into the existing target, restricted to that box, without changing
-layout or picking.
+layout or picking. Vector-image providers can supply a device-resolution
+`UiMaskRaster`; the authored image still determines the tile's intrinsic size,
+and the renderer samples the raster without changing the tile placement.
 
 The isolated `centered_contain_mask_composites_alpha_without_tinting_or_repeating`
 regression exercises the production pass planner and shader with opaque,

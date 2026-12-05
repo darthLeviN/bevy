@@ -173,10 +173,11 @@ impl Tasks {
         let clip = shape.as_ref().map_or(area, |(bounds, _)| *bounds);
         if clip.is_empty() { return Rect::EMPTY; }
         let mask = if let Some(mask) = layer.mask {
-            let Some(pass) = image_size(mask.image).and_then(|size| image_mask_pass(
-                mask, size, layer.scale_factor, viewport, clip,
-                !layer.operations.is_empty() || space == Some(CompositingSpace::Srgb), space,
-            )) else {
+            let Some(pass) = image_size(mask.source).and_then(|intrinsic| {
+                image_size(mask.image)?;
+                image_mask_pass(mask, intrinsic, layer.scale_factor, viewport, clip,
+                    !layer.operations.is_empty() || space == Some(CompositingSpace::Srgb), space)
+            }) else {
                 // A mask that cannot yet be sampled is transparent, not absent.
                 return Rect::EMPTY;
             };
@@ -544,6 +545,32 @@ mod tests {
         UiFilterGroup { root: entity(root), members: members.iter().map(|id| entity(*id)).collect(),
             operations: vec![UiFilterOperation::default()], scale_factor: 1.0, clip: None, mask: None }
     }
+    #[test]
+    fn mask_raster_resolution_does_not_change_intrinsic_tile_size() {
+        use crate::ui_filter::ExtractedUiMask;
+        use bevy_math::Affine2;
+        use bevy_ui::{BackgroundRepeat, UiMaskSize};
+
+        let mut layer = group(1, &[1]);
+        layer.operations.clear();
+        layer.scale_factor = 2.0;
+        let source = AssetId::default();
+        let raster = bevy_asset::Assets::<Image>::default().reserve_handle().id();
+        layer.mask = Some(ExtractedUiMask {
+            image: raster, source, transform: Affine2::from_translation(Vec2::splat(40.0)),
+            box_size: Vec2::splat(80.0), position: Vec2::splat(0.5),
+            size: UiMaskSize::Auto, repeat: BackgroundRepeat::NoRepeat,
+        });
+        let filters = ExtractedUiFilters { groups: vec![layer] };
+        let viewport = Rect::new(0.0, 0.0, 80.0, 80.0);
+        let mut tasks = Tasks::default();
+        tasks.prepare_group(0, &[Step::Draw(0..1)], &filters, UVec2::splat(80), viewport, None,
+            &|id| if id == source { Some(UVec2::new(9, 7)) } else { Some(UVec2::new(18, 14)) }, &|_| None);
+        assert_eq!(tasks.image_masks[&0].image, raster);
+        assert_eq!(tasks.image_masks[&0].scissor, [0, 0, 80, 80]);
+        assert!(tasks.image_masks[&0].params.tile().abs_diff_eq(Vec2::new(18.0, 14.0), 1e-5));
+    }
+
     #[test]
     fn filter_layers_follow_resolved_srgb_space_including_nested_groups() {
         let mut outer = group(1, &[1, 2]);

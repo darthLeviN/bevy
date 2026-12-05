@@ -28,6 +28,29 @@ pub enum UiMaskSize {
     Cover,
 }
 
+impl UiMaskSize {
+    /// Returns the tile's physical size without rounding to texels. `intrinsic`
+    /// is the source image's logical size, not the chosen raster resolution.
+    pub fn physical_tile_size(self, intrinsic: Vec2, box_size: Vec2, scale_factor: f32) -> Vec2 {
+        let fit = box_size / intrinsic;
+        intrinsic * match self {
+            Self::Auto => scale_factor,
+            Self::Contain => fit.min_element(),
+            Self::Cover => fit.max_element(),
+        }
+    }
+}
+
+/// A device-resolution raster of a `UiMask` source. Its texel dimensions do not
+/// determine the mask's layout, size or alignment.
+#[derive(Component, Clone, Debug, PartialEq)]
+pub struct UiMaskRaster {
+    /// The authored image the raster was generated from.
+    pub source: Handle<Image>,
+    /// The mask texture to sample.
+    pub image: Handle<Image>,
+}
+
 /// Fraction of the space left after subtracting the mask tile from its box.
 /// `(0, 0)` is top-left and `(0.5, 0.5)` centers the tile.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]

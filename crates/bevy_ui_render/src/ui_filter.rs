@@ -12,7 +12,7 @@ use bevy_math::{Affine2, Rect, Vec2};
 use bevy_render::{sync_world::MainEntity, Extract};
 use bevy_ui::{
     BackgroundRepeat, CalculatedClip, ComputedNode, Display, Node, UiFilter, UiFilterOperation,
-    UiGlobalTransform, UiMask, UiMaskSize, UiOpacity, UiStack,
+    UiGlobalTransform, UiMask, UiMaskRaster, UiMaskSize, UiOpacity, UiStack,
 };
 
 use crate::{
@@ -47,6 +47,7 @@ pub struct UiFilterGroup {
 #[derive(Clone, Copy, Debug)]
 pub struct ExtractedUiMask {
     pub(crate) image: AssetId<Image>,
+    pub(crate) source: AssetId<Image>,
     pub(crate) transform: Affine2,
     pub(crate) box_size: Vec2,
     pub(crate) position: Vec2,
@@ -188,6 +189,7 @@ pub(crate) fn extract_ui_filters(
             Option<&UiFilter>,
             Option<&UiOpacity>,
             Option<&UiMask>,
+            Option<&UiMaskRaster>,
             Option<&UiGlobalTransform>,
             Option<&ComputedNode>,
             Option<&InheritedVisibility>,
@@ -206,16 +208,21 @@ pub(crate) fn extract_ui_filters(
     let nodes = nodes
         .iter()
         .map(
-            |(entity, parent, filter, opacity, mask, transform, computed, visibility, node, clip)| {
+            |(entity, parent, filter, opacity, mask, raster, transform, computed, visibility, node, clip)| {
                 let operations = filter_operations(filter, opacity);
-                let mask = mask.and_then(|mask| Some(ExtractedUiMask {
-                    image: mask.image.as_ref()?.id(),
-                    transform: transform?.into(),
-                    box_size: computed?.size(),
-                    position: mask.position.0,
-                    size: mask.size,
-                    repeat: mask.repeat,
-                }));
+                let mask = mask.and_then(|mask| {
+                    let source = mask.image.as_ref()?.id();
+                    let image = raster.filter(|raster| raster.source.id() == source)
+                        .map_or(source, |raster| raster.image.id());
+                    Some(ExtractedUiMask {
+                        image, source,
+                        transform: transform?.into(),
+                        box_size: computed?.size(),
+                        position: mask.position.0,
+                        size: mask.size,
+                        repeat: mask.repeat,
+                    })
+                });
                 let active = !operations.is_empty() || mask.is_some();
                 let scale_factor = if active {
                     computed.map_or(1.0, |computed| computed.inverse_scale_factor.recip())

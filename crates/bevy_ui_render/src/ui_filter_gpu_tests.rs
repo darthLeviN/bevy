@@ -342,7 +342,8 @@ fn centered_contain_mask_composites_alpha_without_tinting_or_repeating() {
     let filters = ExtractedUiFilters { groups: vec![UiFilterGroup {
         root, members: vec![root], scale_factor: 1.0, clip: None, operations: Vec::new(),
         mask: Some(ExtractedUiMask {
-            image: Default::default(), transform: Affine2::from_translation(Vec2::splat(1.5)),
+            image: Default::default(), source: Default::default(),
+                        transform: Affine2::from_translation(Vec2::splat(1.5)),
             box_size: Vec2::splat(3.0), position: Vec2::splat(0.5),
             size: UiMaskSize::Contain, repeat: BackgroundRepeat::NoRepeat,
         }),
@@ -426,7 +427,8 @@ fn composite_respects_rotated_and_polygon_ancestor_clips() {
             root, members: vec![root], scale_factor: 1.0, clip: Some(clip.clone()),
             operations: if masked { vec![] } else { vec![UiFilterOperation::Opacity(1.0)] },
             mask: masked.then_some(ExtractedUiMask {
-                image: Default::default(), transform: Affine2::from_translation(Vec2::splat(3.5)),
+                image: Default::default(), source: Default::default(),
+                                transform: Affine2::from_translation(Vec2::splat(3.5)),
                 box_size: Vec2::splat(7.0), position: Vec2::splat(0.5),
                 size: UiMaskSize::Contain, repeat: BackgroundRepeat::NoRepeat,
             }),
