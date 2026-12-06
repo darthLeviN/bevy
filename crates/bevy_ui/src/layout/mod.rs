@@ -1393,6 +1393,51 @@ mod tests {
     }
 
     #[test]
+    fn ui_rounding_keeps_adjacent_nested_rows_touching_at_fractional_scale() {
+        for display in [Display::Block, Display::Flex] {
+            let mut app = setup_ui_test_app();
+            let parent = app.world_mut().spawn(Node {
+                display,
+                flex_direction: FlexDirection::Column,
+                position_type: PositionType::Absolute,
+                top: Val::Px(7.3),
+                width: Val::Px(300.0),
+                height: Val::Px(400.0),
+                padding: UiRect::top(Val::Px(9.0)),
+                ..default()
+            }).id();
+            let mut rows = Vec::new();
+            let mut shells = Vec::new();
+            for _ in 0..8 {
+                let row = app.world_mut().spawn((Node {
+                    height: Val::Px(26.0), width: Val::Percent(100.0),
+                    flex_shrink: 0.0, ..default()
+                }, ChildOf(parent))).id();
+                let shell = app.world_mut().spawn((Node {
+                    height: Val::Percent(100.0), width: Val::Percent(100.0), ..default()
+                }, ChildOf(row))).id();
+                rows.push(row);
+                shells.push(shell);
+            }
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                app.world_mut().resource_mut::<UiScale>().0 = scale;
+                app.update();
+                for nodes in [&rows, &shells] {
+                    for pair in nodes.windows(2) {
+                        let world = app.world();
+                        let edge = |entity, sign| {
+                            world.get::<UiGlobalTransform>(entity).unwrap().affine().translation.y
+                                + sign * world.get::<ComputedNode>(entity).unwrap().size().y * 0.5
+                        };
+                        assert_eq!(edge(pair[0], 1.0), edge(pair[1], -1.0),
+                            "{display:?} rows must not overlap or leave a seam at scale {scale}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn no_camera_ui() {
         let mut app = App::new();
 
