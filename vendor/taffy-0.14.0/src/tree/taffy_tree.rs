@@ -8,7 +8,7 @@ use slotmap::{DefaultKey, SlotMap};
 #[cfg(feature = "block_layout")]
 use crate::block::BlockContext;
 use crate::geometry::Size;
-use crate::style::{AvailableSpace, Display, Style};
+use crate::style::{AvailableSpace, Display, Position, Style};
 use crate::sys::DefaultCheapStr;
 use crate::tree::{
     Cache, ClearState, Layout, LayoutInput, LayoutOutput, LayoutPartialTree, NodeId, PrintTree, RoundTree, RunMode,
@@ -306,6 +306,32 @@ where
 
             debug_log!(display_mode);
             debug_log_node!(inputs);
+
+            // A measured node can have out-of-flow children without those children
+            // replacing its intrinsic content. Measure its border box as a leaf,
+            // then let the normal container algorithm lay out the descendants.
+            let mut inputs = inputs;
+            let node_key = node_id.into();
+            if display_mode != Display::None
+                && has_children
+                && tree.taffy.nodes[node_key].has_context
+                && tree.taffy.children[node_key].iter().all(|child| {
+                    let style = &tree.taffy.nodes[(*child).into()].style;
+                    style.display == Display::None || style.position == Position::Absolute
+                })
+            {
+                let style = &tree.taffy.nodes[node_key].style;
+                let context = tree.taffy.node_context_data.get_mut(node_key);
+                let measured = (tree.measure_function)(inputs, node_id, context, style).size;
+                if inputs.known_dimensions.width.is_none() {
+                    inputs.known_dimensions.width = Some(measured.width);
+                    inputs.known_dimensions_are_definite.width = false;
+                }
+                if inputs.known_dimensions.height.is_none() {
+                    inputs.known_dimensions.height = Some(measured.height);
+                    inputs.known_dimensions_are_definite.height = false;
+                }
+            }
 
             // Dispatch to a layout algorithm based on the node's display style and whether the node has children or not.
             match (display_mode, has_children) {

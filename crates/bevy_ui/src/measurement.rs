@@ -64,7 +64,7 @@ fn resolve_axis(
         min,
         preferred,
         max,
-        effective: known_size.or(preferred.or(min).maybe_clamp(min, max)),
+        effective: known_size.or(preferred.maybe_clamp(min, max)),
     }
 }
 
@@ -89,6 +89,29 @@ impl MeasureArgs<'_> {
             self.style.size.height,
             self.style.max_size.height,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taffy::style::{Dimension, LengthPercentageAuto};
+
+    #[test]
+    fn axis_minimum_constrains_but_does_not_supply_preferred_size() {
+        let min = LengthPercentageAuto::length(0.0);
+        let max = LengthPercentageAuto::length(40.0);
+        let auto = Dimension::auto();
+        let resolve = |known, preferred| {
+            resolve_axis(known, AvailableSpace::MaxContent, min, preferred, max)
+        };
+
+        let axis = resolve(None, auto);
+        assert_eq!(axis.min, Some(0.0));
+        assert_eq!(axis.effective, None);
+        assert_eq!(resolve(None, Dimension::length(50.0)).effective, Some(40.0));
+        assert_eq!(resolve(None, Dimension::length(-5.0)).effective, Some(0.0));
+        assert_eq!(resolve(Some(60.0), Dimension::length(20.0)).effective, Some(60.0));
     }
 }
 
@@ -139,20 +162,26 @@ impl Measure for FixedMeasure {
 #[derive(Component, Reflect, Default)]
 #[reflect(Component, Default)]
 pub struct ContentSize {
-    /// The `Measure` used to compute the intrinsic size
+    /// A measurement pending transfer to the layout tree. `None` after transfer
+    /// does not mean that the active intrinsic measurement has been cleared.
     #[reflect(ignore)]
     pub(crate) measure: Option<NodeMeasure>,
+    /// Clearing is explicit because `measure` becomes `None` after transfer to Taffy.
+    #[reflect(ignore)]
+    pub(crate) clear_requested: bool,
 }
 
 impl ContentSize {
     /// Set a `Measure` for the UI node entity with this component
     pub fn set(&mut self, measure: NodeMeasure) {
         self.measure = Some(measure);
+        self.clear_requested = false;
     }
 
-    /// Clear the current `Measure` for this UI node.
+    /// Explicitly request removal of this UI node's active layout measurement.
     pub fn clear(&mut self) {
         self.measure = None;
+        self.clear_requested = true;
     }
 
     /// Creates a `ContentSize` with a `Measure` that always returns given `size` argument, regardless of the UI layout's constraints.

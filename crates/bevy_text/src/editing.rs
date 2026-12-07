@@ -138,7 +138,9 @@ pub struct EditableText {
     /// Each component is applied to both edges of its axis. Values are clamped
     /// to `0.0..=0.5`, and non-finite values are treated as zero.
     pub cursor_margin: Vec2,
-    /// Cursor width, relative to font size
+    /// Cursor width relative to font size, used when
+    /// [`TextCursorStyle::caret_width`](crate::TextCursorStyle::caret_width) is `None`
+    /// or no cursor style is present.
     pub cursor_width: f32,
     /// Cursor blink period in seconds.
     pub cursor_blink_period: Duration,

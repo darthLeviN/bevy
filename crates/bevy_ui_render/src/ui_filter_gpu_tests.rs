@@ -13,7 +13,7 @@ use super::{Params, Slot, Step, Tasks, FULLSCREEN};
 use crate::{ExtractedUiFilters, UiFilterGroup};
 use bevy_color::Color;
 use bevy_ecs::entity::Entity;
-use bevy_math::{Rect, UVec2, Vec2};
+use bevy_math::{Affine2, Rect, UVec2, Vec2};
 use bevy_ui::UiFilterOperation;
 use bevy_platform::future::block_on;
 use bevy_render::render_resource::encase;
@@ -208,6 +208,130 @@ fn effect_fixture() -> (wgpu::Device, wgpu::Queue, wgpu::ShaderModule, wgpu::Bin
         immediate_size: 0,
     });
     (device, queue, shader, layout, pipeline_layout)
+}
+
+// Compile the production anti-aliased shape functions, not a test coverage model.
+fn caret_shape_shader() -> String {
+    let source = include_str!("ui.wesl");
+    let constants = source.split_once("const TEXTURED").unwrap().1.split_once("@group").unwrap().0;
+    let geometry = source.split_once("/// Returns the radius").unwrap().1.split_once("@fragment").unwrap().0;
+    let geometry = geometry.replace("@if(ANTI_ALIAS)\n    return sampled_coverage", "return sampled_coverage");
+    let (before, rest) = geometry.split_once("    @else {\n        let inner = sd_inset_rounded_box").unwrap();
+    let (_, after) = rest.split_once("\n}\n\nfn box_hit").unwrap();
+    let geometry = format!("{before}\n}}\n\nfn box_hit{after}")
+        .replace("@if(ANTI_ALIAS) {", "{")
+        .replace("    @else {\n        return center;\n    }", "");
+    format!("const TEXTURED{constants}\n/// Returns the radius{geometry}")
+}
+
+#[test]
+#[ignore = "requires a real wgpu adapter"]
+fn caret_paint_thickness_matches_chromium_pixel_snapped_rect() {
+    let (device, queue, _, _, _) = effect_fixture();
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("caret regression layout"), bind_group_layouts: &[], immediate_size: 0,
+    });
+    let shader_functions = caret_shape_shader();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target_size = UVec2::new(64, 32);
+    let vertices: [[f32; 2]; 6] = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5],
+        [-0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("caret normalized quad"), contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    // Chromium ToPixelSnappedRect goldens for physical x origins 8 + these
+    // fractions and nominal one-DIP widths at the four device scale factors.
+    let widths = [[1, 1, 1, 1], [1, 2, 1, 1], [2, 2, 1, 1], [2, 2, 2, 2]];
+    for (scale_index, scale) in [1.0, 1.25, 1.5, 2.0].into_iter().enumerate() {
+        for (x_index, x_fraction) in [0.0, 0.25, 0.5, 0.75].into_iter().enumerate() {
+            for y_fraction in [0.0, 0.25, 0.5, 0.75] {
+                let origin = Vec2::new(8.0 + x_fraction, 4.0 + y_fraction);
+                let rect = Rect::from_corners(Vec2::ZERO, Vec2::new(scale, 20.0));
+                let (paint, snapped_size) = crate::text::caret_paint_geometry(rect, Affine2::from_translation(origin));
+                let expected_min = UVec2::new(8 + u32::from(x_fraction >= 0.5), 4 + u32::from(y_fraction >= 0.5));
+                let expected_width = widths[scale_index][x_index];
+                for (name, center, size) in [
+                    ("raw", origin + rect.size() * 0.5, rect.size()),
+                    ("snapped", paint.translation, snapped_size),
+                ] {
+                    let quad = crate::border_quad_size(size, Affine2::IDENTITY, true);
+                    let wrapper = format!(r#"
+struct Output {{ @builtin(position) position: vec4<f32>, @location(0) point: vec2<f32> }};
+@vertex fn vertex(@location(0) vertex: vec2<f32>) -> Output {{
+    let point = vertex * vec2<f32>({qx}, {qy});
+    let position = point + vec2<f32>({cx}, {cy});
+    var out: Output;
+    out.position = vec4<f32>(position.x / 32.0 - 1.0, 1.0 - position.y / 16.0, 0.0, 1.0);
+    out.point = point;
+    return out;
+}}
+@fragment fn fragment(in: Output) -> @location(0) vec4<f32> {{
+    return draw_uinode(vec4<f32>(1.0), in.point, vec2<f32>({sx}, {sy}),
+        vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0u, vec4<f32>(1.0, 0.0, 0.0, 1.0));
+}}
+"#, qx = quad.x, qy = quad.y, cx = center.x, cy = center.y, sx = size.x, sy = size.y);
+                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("production caret shape shader"),
+                        source: wgpu::ShaderSource::Wgsl(format!("{shader_functions}\n{wrapper}").into()),
+                    });
+                    let pipeline = pipeline(&device, &layout, &shader, format, Some(wgpu::BlendState::ALPHA_BLENDING));
+                    let target = texture(&device, format, target_size);
+                    let view = target.create_view(&Default::default());
+                    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("caret regression readback"), size: (64 * 32 * 4) as u64,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+                    });
+                    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("caret regression") });
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("caret regression"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view, depth_slice: None, resolve_target: None,
+                                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                            })],
+                            depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                        });
+                        pass.set_pipeline(&pipeline);
+                        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                        pass.draw(0..6, 0..1);
+                    }
+                    encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo {
+                        buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None },
+                    }, target.size());
+                    queue.submit([encoder.finish()]);
+                    let slice = readback.slice(..);
+                    let (sender, receiver) = mpsc::channel();
+                    slice.map_async(wgpu::MapMode::Read, move |result| { sender.send(result).unwrap(); });
+                    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll caret readback");
+                    receiver.recv().unwrap().expect("map caret readback");
+                    let pixels = slice.get_mapped_range().expect("mapped caret readback");
+                    let mut differing_pixels = 0;
+                    for y in 0..target_size.y {
+                        for x in 0..target_size.x {
+                            let inside = x >= expected_min.x && x < expected_min.x + expected_width
+                                && y >= expected_min.y && y < expected_min.y + 20;
+                            let expected = if inside { [255; 4] } else { [0; 4] };
+                            let index = ((y * target_size.x + x) * 4) as usize;
+                            if pixels[index..index + 4] != expected {
+                                differing_pixels += 1;
+                                assert_ne!(name, "snapped", "{name} scale={scale} origin={origin:?} pixel=({x},{y}) expected={expected:?} actual={:?}", &pixels[index..index + 4]);
+                            }
+                        }
+                    }
+                    if name == "raw" && scale == 1.25 && x_fraction == 0.25 && y_fraction == 0.25 {
+                        assert!(differing_pixels > 0, "raw paint must differ from the reference");
+                        let row = 10 * target_size.x as usize * 4;
+                        let solid_columns = (0..target_size.x as usize).filter(|&x| pixels[row + x * 4 + 3] == 255).count();
+                        assert_eq!(solid_columns, 1, "raw fractional caret solid columns");
+                        assert_eq!(expected_width, 2, "Chromium snapped reference columns");
+                    }
+                    drop(pixels);
+                    readback.unmap();
+                }
+            }
+        }
+    }
 }
 
 #[test]

@@ -202,6 +202,12 @@ impl UiSurface {
         }
     }
 
+    /// Whether an entity has an intrinsic content measurement in the layout tree.
+    pub fn has_node_context(&self, entity: Entity) -> bool {
+        self.entity_to_taffy.get(&entity)
+            .is_some_and(|node| self.taffy.get_node_context(node.id).is_some())
+    }
+
     /// Update the `MeasureFunc` of the taffy node corresponding to the given [`Entity`] if the node exists.
     pub fn update_node_context(&mut self, entity: Entity, context: NodeMeasure) -> Option<()> {
         let taffy_node = self.entity_to_taffy.get(&entity)?;

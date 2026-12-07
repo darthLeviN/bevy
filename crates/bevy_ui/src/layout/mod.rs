@@ -31,6 +31,17 @@ mod deferred_size;
 pub use deferred_size::{DeferredLayoutLength, DeferredUiSize};
 pub mod ui_surface;
 
+fn take_content_measure(
+    surface: &mut UiSurface,
+    entity: Entity,
+    content: &mut ContentSize,
+) -> Option<crate::NodeMeasure> {
+    if core::mem::take(&mut content.clear_requested) {
+        surface.try_remove_node_context(entity);
+    }
+    content.measure.take()
+}
+
 #[derive(Clone, Copy)]
 pub struct LayoutContext {
     pub scale_factor: f32,
@@ -169,10 +180,8 @@ pub fn ui_layout_system(
                     *em_size,
                     *rem_size,
                 );
-                if content_size.is_changed() && content_size.measure.is_none() {
-                    ui_surface.try_remove_node_context(entity);
-                }
-                let measure = content_size.bypass_change_detection().measure.take();
+                let measure = take_content_measure(&mut ui_surface, entity,
+                    content_size.bypass_change_detection());
                 ui_surface.upsert_node_with_deferred_size(
                     &layout_context, entity, &node, measure, deferred_size.as_deref(),
                 );
@@ -1252,6 +1261,73 @@ mod tests {
     }
 
     #[test]
+    fn measured_node_with_out_of_flow_children_keeps_intrinsic_size() {
+        let mut app = setup_ui_test_app();
+        let parent = app.world_mut().spawn((
+            Node {
+                align_self: AlignSelf::Start,
+                border: UiRect::all(px(2.)),
+                padding: UiRect::all(px(3.)),
+                ..default()
+            },
+            ContentSize::fixed_size(Vec2::new(50., 25.)),
+        )).id();
+        let child = app.world_mut().spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(7.),
+                top: px(8.),
+                width: px(20.),
+                height: px(10.),
+                ..default()
+            },
+            ChildOf(parent),
+        )).id();
+        let hidden = app.world_mut().spawn((
+            Node { display: Display::None, ..default() },
+            ChildOf(parent),
+        )).id();
+        app.update();
+
+        {
+            let mut surface = app.world_mut().resource_mut::<UiSurface>();
+            let layout = surface.get_layout(parent, true).unwrap().0;
+            assert_eq!((layout.size.width, layout.size.height), (60., 35.));
+            assert_eq!((layout.content_box_width(), layout.content_box_height()), (50., 25.));
+            let layout = surface.get_layout(child, true).unwrap().0;
+            assert_eq!((layout.size.width, layout.size.height), (20., 10.));
+            assert_eq!((layout.location.x, layout.location.y), (9., 10.));
+            let layout = surface.get_layout(hidden, true).unwrap().0;
+            assert_eq!((layout.size.width, layout.size.height), (0., 0.));
+        }
+
+        {
+            let mut node = app.world_mut().get_mut::<Node>(parent).unwrap();
+            node.width = px(80.);
+            node.height = px(40.);
+        }
+        app.update();
+        {
+            let mut surface = app.world_mut().resource_mut::<UiSurface>();
+            let layout = surface.get_layout(parent, true).unwrap().0;
+            assert_eq!((layout.size.width, layout.size.height), (80., 40.));
+            let layout = surface.get_layout(child, true).unwrap().0;
+            assert_eq!((layout.size.width, layout.size.height), (20., 10.));
+        }
+
+        {
+            let mut node = app.world_mut().get_mut::<Node>(parent).unwrap();
+            node.width = Val::Auto;
+            node.height = Val::Auto;
+        }
+        app.world_mut().get_mut::<Node>(child).unwrap().position_type = PositionType::Relative;
+        app.update();
+        let mut surface = app.world_mut().resource_mut::<UiSurface>();
+        let layout = surface.get_layout(parent, true).unwrap().0;
+        assert_eq!((layout.size.width, layout.size.height), (30., 20.));
+    }
+
+    #[test]
     fn measure_funcs_should_be_removed_on_content_size_clear() {
         let mut app = setup_ui_test_app();
         let world = app.world_mut();
@@ -1296,6 +1372,48 @@ mod tests {
         let layout = ui_surface.get_layout(ui_entity, true).unwrap().0;
         assert_eq!(layout.size.width, 0.);
         assert_eq!(layout.size.height, 0.);
+    }
+
+    #[test]
+    fn intrinsic_measure_survives_component_touch_with_absolute_placeholder() {
+        use bevy_ecs::system::SystemState;
+        use bevy_text::{ComputedTextBlock, FontCx};
+        let mut world = World::new();
+        let input = world.spawn_empty().id();
+        let placeholder = world.spawn_empty().id();
+        let mut buffers = SystemState::<Query<&mut ComputedTextBlock>>::new(&mut world);
+        let mut query = buffers.get_mut(&mut world).unwrap();
+        let mut fonts = FontCx::default();
+        let mut surface = UiSurface::default();
+        let node = Node {
+            border: UiRect::all(px(2.0)), padding: UiRect::all(px(3.0)),
+            ..default()
+        };
+        let mut content = ContentSize::fixed_size(Vec2::new(50.0, 25.0));
+        let measure = super::take_content_measure(&mut surface, input, &mut content);
+        surface.upsert_node(&LayoutContext::TEST_CONTEXT, input, &node, measure);
+        surface.upsert_node(&LayoutContext::TEST_CONTEXT, placeholder,
+            &Node { position_type: PositionType::Absolute, ..default() },
+            ContentSize::fixed_size(Vec2::new(50.0, 25.0)).measure.take());
+        surface.update_children(input, [placeholder].into_iter());
+        surface.compute_layout(input, UVec2::new(300, 200), &mut query, &mut fonts);
+        assert_eq!(surface.get_layout(input, true).unwrap().0.size.height, 35.0);
+
+        // The payload was transferred to Taffy. A later mutable component touch
+        // must not be mistaken for an explicit request to remove that payload.
+        let measure = super::take_content_measure(&mut surface, input, &mut content);
+        surface.upsert_node(&LayoutContext::TEST_CONTEXT, input, &node, measure);
+        surface.compute_layout(input, UVec2::new(300, 200), &mut query, &mut fonts);
+        assert_eq!(surface.get_layout(input, true).unwrap().0.size.height, 35.0,
+            "input collapsed to padding while its placeholder still has content");
+        assert_eq!(surface.get_layout(placeholder, true).unwrap().0.size.height, 25.0);
+
+        content.clear();
+        let measure = super::take_content_measure(&mut surface, input, &mut content);
+        surface.upsert_node(&LayoutContext::TEST_CONTEXT, input, &node, measure);
+        surface.compute_layout(input, UVec2::new(300, 200), &mut query, &mut fonts);
+        assert_eq!(surface.get_layout(input, true).unwrap().0.size.height, 10.0,
+            "explicit clear must still remove the intrinsic measurement");
     }
 
     #[test]

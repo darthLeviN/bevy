@@ -1,7 +1,7 @@
 use core::hash::BuildHasher;
 use core::time::Duration;
 
-use crate::{ComputedNode, ComputedUiRenderTargetInfo, ContentSize, NodeMeasure};
+use crate::{ComputedNode, ComputedUiRenderTargetInfo, ComputedUiTargetCamera, ContentSize, NodeMeasure};
 use bevy_asset::Assets;
 
 use bevy_ecs::{
@@ -20,13 +20,78 @@ use bevy_text::{
     add_glyph_to_atlas, cursor_reveal_rect, get_glyph_atlas_info, scrollable_text_layout_width,
     EditableText, EditableTextGeneration, Font, FontAtlasKey, FontAtlasSet, FontCx, FontHinting,
     FontSize, GlyphCacheKey, LayoutCx, LineBreak, LineHeight, PositionedGlyph, RemSize,
-    RunGeometry, ScaleCx, TextBrush, TextFont, TextLayout, TextLayoutInfo, TextLineYBounds,
+    RunGeometry, ScaleCx, TextBrush, TextCursorStyle, TextFont, TextLayout, TextLayoutInfo,
+    TextLineYBounds,
 };
 use bevy_time::{Real, Time};
 use parley::{BoundingBox, PositionedLayoutItem, StyleProperty};
 use smallvec::SmallVec;
 use swash::FontRef;
 use taffy::MaybeMath;
+
+// Blink paints the text fragment's font height, not the CSS line box:
+// core/layout/inline/caret_rect.cc and platform/fonts/font_metrics.h.
+fn text_fragment_caret_rect(
+    editor: &parley::PlainEditor<TextBrush>,
+    width: f32,
+    viewport_width: f32,
+    align_right: bool,
+) -> Option<Rect> {
+    let mut rect = bounding_box_to_rect(editor.cursor_geometry(width)?);
+    let layout = editor.try_layout()?;
+    let line = layout.lines().find(|line| {
+        line.metrics().block_min_coord == rect.min.y
+            && line.metrics().block_max_coord == rect.max.y
+    })?;
+    let line_metrics = line.metrics();
+    let cluster = editor.raw_selection().focus().visual_clusters(layout)
+        .into_iter().flatten()
+        .filter(|cluster| cluster.line().metrics().block_min_coord == rect.min.y)
+        .min_by(|a, b| {
+            let distance = |cluster: &parley::Cluster<'_, TextBrush>| {
+                let x = cluster.visual_offset().unwrap_or_default();
+                (rect.min.x - x).abs().min((rect.min.x - x - cluster.advance()).abs())
+            };
+            distance(a).total_cmp(&distance(b))
+        });
+    let is_line_break = cluster.as_ref().is_some_and(|cluster| cluster.is_hard_line_break());
+    let line_end = line_metrics.offset + line_metrics.advance;
+    let min_x = if align_right { line_metrics.inline_min_coord.min(0.0) } else { line_metrics.inline_min_coord };
+    let max_x = if align_right { line_end } else { viewport_width.max(line_end) } - width;
+    rect.min.x = caret_inline_position(rect.min.x, width, is_line_break, min_x, max_x);
+    rect.max.x = rect.min.x + width;
+    let (ascent, descent) = cluster.map(|cluster| {
+        let run = cluster.run();
+        (run.metrics().ascent, run.metrics().descent)
+    }).unwrap_or((line_metrics.ascent, line_metrics.descent));
+    // InlineBoxState::ComputeTextMetrics adds half-leading to the rounded
+    // font height. Parley's baseline rounds earlier, losing half a pixel when
+    // the CSS line box and the font height have different parity.
+    let line_ascent = line_metrics.ascent.round();
+    let line_descent = line_metrics.descent.round();
+    let baseline = line_metrics.block_min_coord
+        + (line_metrics.line_height - line_ascent - line_descent) * 0.5
+        + line_ascent;
+    rect.min.y = baseline - ascent.round();
+    rect.max.y = baseline + descent.round();
+    Some(rect)
+}
+
+// Blink ComputeLocalCaretRectAtTextOffset centers the bar at the shaped text
+// offset, then ClampAndRound snaps its inline location before paint snapping.
+// Keep this separate from paint snapping: typing changes the shaped offset.
+fn caret_inline_position(shaped_x: f32, width: f32, is_line_break: bool, min: f32, max: f32) -> f32 {
+    // Blink LayoutUnit stores six fractional bits; this is not a cursor-size override.
+    let layout_unit = |value: f32| ((value * 64.0) as i32) as f32 / 64.0;
+    let min = layout_unit(min).ceil();
+    let max = layout_unit(max).floor();
+    if min >= max {
+        return max;
+    }
+    let centered = layout_unit(shaped_x)
+        - if is_line_break { 0.0 } else { layout_unit(width * 0.5) };
+    (centered.clamp(min, max) + 0.5).floor()
+}
 
 struct TextInputMeasure {
     width: Option<f32>,
@@ -61,6 +126,92 @@ impl crate::Measure for TextInputMeasure {
             .maybe_clamp(height.min, height.max);
 
         Vec2::new(x, y).ceil()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{caret_inline_position, caret_width_physical, TextInputMeasure};
+    use crate::{AvailableSpace, Measure, MeasureArgs};
+    use bevy_math::Vec2;
+    use bevy_text::FontCx;
+    use taffy::style::LengthPercentageAuto;
+
+    #[test]
+    fn typing_cursor_centers_and_rounds_shaped_offsets_before_paint() {
+        for (shaped_x, width, line_break, min, max, expected) in [
+            (0.0, 1.25, false, 0.0, 98.75, 0.0),
+            (10.25, 1.25, false, 0.0, 98.75, 10.0),
+            (10.75, 1.25, false, 0.0, 98.75, 10.0),
+            (11.25, 1.25, false, 0.0, 98.75, 11.0),
+            (99.75, 1.25, false, 0.0, 98.75, 98.0),
+            (10.75, 1.25, true, 0.0, 98.75, 11.0),
+            (-0.5, 0.0, true, -10.0, 10.0, 0.0),
+            (0.0, 1.25, false, 0.75, 0.5, 0.0),
+        ] {
+            assert_eq!(caret_inline_position(shaped_x, width, line_break, min, max), expected);
+        }
+    }
+
+    #[test]
+    fn caret_width_matches_chromium_bar_caret_width() {
+        // Chromium 156.0.8078.80: LocalFrameView::BarCaretWidth converts
+        // max(1, WidgetBase::DIPsToBlinkSpace(1)) to a 6-bit LayoutUnit.
+        for (device_scale, expected) in [
+            (0.75, 1.0), (1.0, 1.0), (1.2, 76.0 / 64.0),
+            (1.25, 1.25), (1.5, 1.5), (2.0, 2.0),
+        ] {
+            for ui_scale in [0.5, 1.0, 1.5, 2.0] {
+                assert_eq!(caret_width_physical(Some(1.0), 0.1, 13.0,
+                    device_scale * ui_scale, device_scale), expected,
+                    "browser cursor width must not shrink with UI/font scaling");
+            }
+        }
+    }
+
+    #[test]
+    fn caret_width_uses_device_independent_pixels_or_scaled_font_fallback() {
+        for font_size in [10.0, 24.0] {
+            assert_eq!(caret_width_physical(Some(1.0), 0.2, font_size, 1.0, 1.0), 1.0);
+            assert_eq!(caret_width_physical(Some(1.0), 0.2, font_size, 2.0, 2.0), 2.0);
+            assert_eq!(caret_width_physical(Some(2.5), 0.2, font_size, 2.0, 2.0), 5.0);
+            assert_eq!(caret_width_physical(None, 0.2, font_size, 2.0, 2.0), 0.2 * font_size * 2.0);
+            assert_eq!(caret_width_physical(None, 0.2, font_size, 1.0, 2.0), 0.2 * font_size);
+        }
+    }
+
+    #[test]
+    fn invalid_caret_width_inputs_produce_zero_geometry_width() {
+        for invalid in [-1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(caret_width_physical(Some(invalid), 0.2, 10.0, 1.0, 1.0), 0.0);
+            assert_eq!(caret_width_physical(None, invalid, 10.0, 1.0, 1.0), 0.0);
+            assert_eq!(caret_width_physical(None, 0.2, invalid, 1.0, 1.0), 0.0);
+            assert_eq!(caret_width_physical(Some(1.0), 0.2, 10.0, 1.0, invalid), 0.0);
+        }
+        assert_eq!(caret_width_physical(Some(0.0), 0.2, 10.0, 1.0, 1.0), 0.0);
+        assert_eq!(caret_width_physical(Some(f32::MAX), 0.2, 10.0, 2.0, 2.0), 0.0);
+    }
+
+    #[test]
+    fn auto_size_with_zero_minimum_preserves_intrinsic_input_size() {
+        let mut style = taffy::Style::default();
+        style.min_size.width = LengthPercentageAuto::length(0.0);
+        style.min_size.height = LengthPercentageAuto::length(0.0);
+        let mut font_system = FontCx::default();
+        let mut measure = TextInputMeasure {
+            width: Some(73.25),
+            height: Some(18.5),
+        };
+        let size = measure.measure(MeasureArgs {
+            known_width: None,
+            known_height: None,
+            available_width: AvailableSpace::MaxContent,
+            available_height: AvailableSpace::MaxContent,
+            font_system: &mut font_system,
+            buffer: None,
+            style: &style,
+        });
+        assert_eq!(size, Vec2::new(74.0, 19.0));
     }
 }
 
@@ -310,11 +461,14 @@ pub fn update_editable_text_layout(
         &TextLayout,
         Ref<FontHinting>,
         Ref<ComputedUiRenderTargetInfo>,
+        &ComputedUiTargetCamera,
+        Option<&TextCursorStyle>,
         &mut EditableText,
         &mut TextLayoutInfo,
         &mut EditableTextGeneration,
     )>,
     rem_size: Res<RemSize>,
+    cameras: Query<&bevy_camera::Camera>,
     input_focus: Option<Res<InputFocus>>,
     mut cursor_timer: Local<Duration>,
     mut previous_focus: Local<Option<Entity>>,
@@ -332,6 +486,8 @@ pub fn update_editable_text_layout(
         text_layout,
         hinting,
         target,
+        target_camera,
+        cursor_style,
         mut editable_text,
         mut info,
         mut generation,
@@ -524,13 +680,19 @@ pub fn update_editable_text_layout(
                 *cursor_timer = Duration::ZERO;
             }
 
-            info.cursor = driver
-                .editor
-                .cursor_geometry(
-                    cursor_width * text_font.font_size.eval(target.logical_size(), *rem_size),
-                )
-                .map(bounding_box_to_rect)
-                .map(|rect| (*cursor_timer < cursor_blink_period / 2, rect));
+            let device_scale = target_camera.get()
+                .and_then(|entity| cameras.get(entity).ok()?.target_scaling_factor())
+                .unwrap_or(1.0);
+            let width = caret_width_physical(
+                cursor_style.and_then(|style| style.caret_width),
+                cursor_width,
+                text_font.font_size.eval(target.logical_size(), *rem_size),
+                target.scale_factor(),
+                device_scale,
+            );
+            info.cursor = text_fragment_caret_rect(driver.editor, width, viewport.size.x,
+                            text_layout.justify == bevy_text::Justify::Right)
+                .map(|rect| (width > 0.0 && *cursor_timer < cursor_blink_period / 2, rect));
         } else {
             info.cursor = driver
                 .editor
@@ -565,6 +727,30 @@ pub fn update_editable_text_layout(
     }
 
     *previous_focus = current_focus;
+}
+
+fn caret_width_physical(
+    width: Option<f32>, relative_width: f32, font_size: f32,
+    layout_scale: f32, device_scale: f32,
+) -> f32 {
+    fn valid(value: f32) -> bool {
+        value.is_finite() && value >= 0.0
+    }
+    match width {
+        Some(width) if valid(width) && valid(device_scale) => {
+            let physical = width * device_scale;
+            if !valid(physical) || physical == 0.0 { return 0.0; }
+            // Chromium 156.0.8078.80: LocalFrameView::BarCaretWidth uses
+            // max(1, WindowToViewportScalar(1)), not font/layout zoom. Its
+            // LayoutUnit constructor then truncates to six fractional bits.
+            ((physical.max(1.0) * 64.0) as i32) as f32 / 64.0
+        }
+        None if valid(relative_width) && valid(font_size) && valid(layout_scale) => {
+            let physical = relative_width * font_size * layout_scale;
+            if valid(physical) { physical } else { 0.0 }
+        }
+        _ => 0.0,
+    }
 }
 
 fn bounding_box_to_rect(geom: BoundingBox) -> Rect {
