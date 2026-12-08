@@ -3612,9 +3612,17 @@ impl UiTargetCamera {
 #[reflect(Component, Default)]
 pub struct IsDefaultUiCamera;
 
+/// Excludes this camera from the automatic highest-order UI-camera fallback.
+/// Useful for diagnostic overlays that explicitly target their own camera and
+/// must not change the camera used by ordinary UI roots. Explicit
+/// [`UiTargetCamera`] and [`IsDefaultUiCamera`] assignments still take precedence.
+#[derive(Component, Default, Clone, Copy, Reflect)]
+#[reflect(Component, Default)]
+pub struct ExcludeFromDefaultUiCamera;
+
 #[derive(SystemParam)]
 pub struct DefaultUiCamera<'w, 's> {
-    cameras: Query<'w, 's, (Entity, &'static Camera, &'static RenderTarget)>,
+    cameras: Query<'w, 's, (Entity, &'static Camera, &'static RenderTarget), Without<ExcludeFromDefaultUiCamera>>,
     default_cameras: Query<'w, 's, Entity, (With<Camera>, With<IsDefaultUiCamera>)>,
     primary_window: Query<'w, 's, Entity, With<PrimaryWindow>>,
 }
