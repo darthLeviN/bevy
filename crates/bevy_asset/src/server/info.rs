@@ -122,6 +122,7 @@ pub(crate) struct AssetServerStats {
 pub(crate) struct AssetInfos {
     path_to_index: HashMap<AssetPath<'static>, TypeIdHashMap<AssetIndex>>,
     infos: HashMap<ErasedAssetIndex, AssetInfo>,
+
     /// If set to `true`, this informs [`AssetInfos`] to track data relevant to watching for changes (such as `load_dependents`)
     /// This should only be set at startup.
     pub(crate) watching_for_changes: bool,
@@ -150,6 +151,7 @@ impl core::fmt::Debug for AssetInfos {
 }
 
 impl AssetInfos {
+
     pub(crate) fn create_loading_handle_untyped(
         &mut self,
         type_id: TypeId,
@@ -249,6 +251,7 @@ impl AssetInfos {
         loading_mode: HandleLoadingMode,
         meta_transform: Option<MetaTransform>,
     ) -> Result<(UntypedHandle, bool), GetOrCreateHandleInternalError> {
+
         let handles = self.path_to_index.entry(path.clone()).or_default();
 
         let type_id = type_id

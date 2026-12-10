@@ -675,7 +675,11 @@ impl TaskPool {
     {
         #[cfg(all(target_arch = "wasm32", feature = "wasm_threads"))]
         if !crate::is_web_worker_thread() {
-            return web_task::spawn_local(future);
+            // Only Rust executor state crosses threads in the returned Task.
+            // The JS driver and local future are destroyed on their owner page.
+            let (task, driver) = crate::owner_task::spawn(future);
+            wasm_bindgen_futures::spawn_local(driver);
+            return task;
         }
         TaskPool::LOCAL_EXECUTOR.with(|executor| executor.spawn(future))
     }

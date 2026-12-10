@@ -32,11 +32,12 @@ use bevy_ecs::{
     change_detection::DetectChanges,
     component::Component,
     entity::{ContainsEntity, Entity, EntityHashMap, EntityHashSet},
+    entity_disabling::Disabled,
     error::BevyError,
     lifecycle::HookContext,
     message::MessageReader,
     prelude::With,
-    query::{Has, QueryItem},
+    query::{Allow, Has, QueryItem},
     reflect::ReflectComponent,
     resource::Resource,
     schedule::{InternedScheduleLabel, IntoScheduleConfigs, ScheduleLabel, SystemSet},
@@ -477,6 +478,7 @@ pub fn extract_cameras(
         Query<(
             Entity,
             RenderEntity,
+            Has<Disabled>,
             &Camera,
             &RenderTarget,
             &CameraRenderGraph,
@@ -494,7 +496,7 @@ pub fn extract_cameras(
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
             ),
-        )>,
+        ), Allow<Disabled>>,
     >,
     primary_window: Extract<Query<Entity, With<PrimaryWindow>>>,
     manual_texture_views: Res<ManualTextureViews>,
@@ -524,6 +526,7 @@ pub fn extract_cameras(
     for (
         main_entity,
         render_entity,
+        disabled,
         camera,
         render_target,
         camera_render_graph,
@@ -543,7 +546,9 @@ pub fn extract_cameras(
         ),
     ) in query.iter()
     {
-        if !camera.is_active {
+        if disabled || !camera.is_active {
+            // Disabled source cameras are retained for restoration, not despawned.
+            // Their old render-world views must still be retired.
             // Note: `RenderVisibleEntities` is here because several other retained data `ViewBinnedRenderPhase<Opaque3d>` will be removed when camera is not active
             commands
                 .entity(render_entity)

@@ -133,6 +133,8 @@ cfg::multi_threaded! {
 mod worker_block_on;
 #[cfg(all(feature = "async_executor", any(test, all(target_arch = "wasm32", feature = "wasm_threads"))))]
 mod pool_signal;
+#[cfg(all(feature = "async_executor", any(test, all(target_arch = "wasm32", feature = "wasm_threads"))))]
+mod owner_task;
 
 #[cfg(not(all(target_arch = "wasm32", feature = "wasm_threads")))]
 pub use bevy_platform::future::block_on;

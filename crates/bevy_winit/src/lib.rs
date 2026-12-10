@@ -178,6 +178,7 @@ impl Plugin for WinitPlugin {
     }
 }
 
+
 /// Events that can be sent to perform actions inside the winit event loop.
 ///
 /// Sent via the [`EventLoopProxyWrapper`] resource.

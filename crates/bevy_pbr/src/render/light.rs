@@ -435,6 +435,15 @@ pub fn extract_lights(
             )>,
         >,
     >,
+    active_source_lights: Extract<Query<(
+        RenderEntity,
+        &ViewVisibility,
+        AnyOf<(&PointLight, &SpotLight, &DirectionalLight, &RectLight)>,
+    )>>,
+    existing_extracted_lights: Query<Entity, Or<(
+        With<ExtractedPointLight>, With<ExtractedDirectionalLight>, With<ExtractedRectLight>,
+    )>>,
+    mut active_lights: Local<EntityHashSet>,
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     mut existing_render_shadow_map_visible_entities: Query<(
         Entity,
@@ -466,6 +475,19 @@ pub fn extract_lights(
     let point_light_texel_size = 2.0 / point_light_shadow_map.size as f32;
 
     all_lights_found.clear();
+    active_lights.clear();
+    // Extraction above is change-filtered. Unchanged lights still own their
+    // shadow tables, while disabled/removed sources must retire all render state.
+    for (render_entity, visibility, (point, spot, directional, _rect)) in &active_source_lights {
+        if !visibility.get() { continue; }
+        active_lights.insert(render_entity);
+        if point.is_some_and(|light| light.shadow_maps_enabled)
+            || spot.is_some_and(|light| light.shadow_maps_enabled)
+            || directional.is_some_and(|light| light.shadow_maps_enabled)
+        {
+            all_lights_found.insert(render_entity);
+        }
+    }
 
     for (
         main_entity,
@@ -948,6 +970,17 @@ pub fn extract_lights(
             RenderExtractedShadowMapVisibleEntities,
             RenderShadowMapVisibleEntities,
         )>();
+    }
+    for entity in &existing_extracted_lights {
+        if !active_lights.contains(&entity) {
+            commands.entity(entity).remove::<(
+                ExtractedPointLight,
+                ExtractedDirectionalLight,
+                ExtractedRectLight,
+                PointAndSpotLightViewEntities,
+                DirectionalLightViewEntities,
+            )>();
+        }
     }
 }
 
