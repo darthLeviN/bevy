@@ -70,14 +70,14 @@ handles contain only Rust scheduler state; ECS workers may cancel or drop them
 without destroying a page-realm JS closure. A closure-only pool signal stops the
 driver on completion or cancellation, including cancellation before the first
 poll. The previous direct `web_task::spawn_local` handle held a scheduler
-`Arc<LocalRunnable>` containing a JS closure; asset-handle cleanup on an ECS worker
-could destroy that closure in the wrong realm (`table index is out of bounds`).
+`Arc<LocalRunnable>` containing a JS closure; dropping that handle on an ECS worker
+could destroy the closure in the wrong realm (`table index is out of bounds`).
 Workers retain their existing local executor; native task-pool behavior is unchanged.
 
-Run the focused, non-browser regression suite from the repository root:
+Run the focused, non-browser regression suite from the Bevy repository root:
 
 ```sh
-cargo test --manifest-path src/bevy/tests-integration/browser-task-executor/Cargo.toml --target-dir src/target
+cargo test --manifest-path tests-integration/browser-task-executor/Cargo.toml
 ```
 
 It compiles the adapted executor source directly, exercises page-context mutex
@@ -89,9 +89,9 @@ borrowed/local futures and nested
 engine task scopes. Its native integration tests also exercise the actual
 `bevy_tasks` dependency compiled without `cfg(test)`, checking vendored backend
 selection and standard native lock behavior rather than only injected locks.
-It does not establish live browser input,
-worker bootstrap or rendered behavior. The parent repository's actual threaded
-Wasm build must also pass; see its development guide for build commands.
+These native checks do not execute JavaScript closures, Web Worker bootstrap, or
+wasm-bindgen glue, and therefore do not establish JavaScript-realm correctness.
+Build and execute the atomics-enabled Wasm target separately for that coverage.
 
 ## Usage
 
