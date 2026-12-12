@@ -435,6 +435,15 @@ pub fn extract_lights(
             )>,
         >,
     >,
+    active_source_lights: Extract<Query<(
+        RenderEntity,
+        &ViewVisibility,
+        AnyOf<(&PointLight, &SpotLight, &DirectionalLight, &RectLight)>,
+    )>>,
+    existing_extracted_lights: Query<Entity, Or<(
+        With<ExtractedPointLight>, With<ExtractedDirectionalLight>, With<ExtractedRectLight>,
+    )>>,
+    mut active_lights: Local<EntityHashSet>,
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     mut existing_render_shadow_map_visible_entities: Query<(
         Entity,
@@ -466,6 +475,21 @@ pub fn extract_lights(
     let point_light_texel_size = 2.0 / point_light_shadow_map.size as f32;
 
     all_lights_found.clear();
+    active_lights.clear();
+    // EXPERIMENTAL FIX: change-filtered extraction is not a complete set of live
+    // lights. Preserve shadow-table ownership for unchanged, visible sources.
+    // Independent regression coverage is still needed to establish whether this
+    // mismatch caused the reported directional-light shadow-query panic.
+    for (render_entity, visibility, (point, spot, directional, _rect)) in &active_source_lights {
+        if !visibility.get() { continue; }
+        active_lights.insert(render_entity);
+        if point.is_some_and(|light| light.shadow_maps_enabled)
+            || spot.is_some_and(|light| light.shadow_maps_enabled)
+            || directional.is_some_and(|light| light.shadow_maps_enabled)
+        {
+            all_lights_found.insert(render_entity);
+        }
+    }
 
     for (
         main_entity,
@@ -948,6 +972,19 @@ pub fn extract_lights(
             RenderExtractedShadowMapVisibleEntities,
             RenderShadowMapVisibleEntities,
         )>();
+    }
+    // EXPERIMENTAL FIX: retire stale extracted lights and their view associations
+    // together, so shadow rendering cannot retain a light after its tables retire.
+    for entity in &existing_extracted_lights {
+        if !active_lights.contains(&entity) {
+            commands.entity(entity).remove::<(
+                ExtractedPointLight,
+                ExtractedDirectionalLight,
+                ExtractedRectLight,
+                PointAndSpotLightViewEntities,
+                DirectionalLightViewEntities,
+            )>();
+        }
     }
 }
 
