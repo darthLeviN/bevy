@@ -476,8 +476,10 @@ pub fn extract_lights(
 
     all_lights_found.clear();
     active_lights.clear();
-    // Extraction above is change-filtered. Unchanged lights still own their
-    // shadow tables, while disabled/removed sources must retire all render state.
+    // EXPERIMENTAL FIX: change-filtered extraction is not a complete set of live
+    // lights. Preserve shadow-table ownership for unchanged, visible sources.
+    // Independent regression coverage is still needed to establish whether this
+    // mismatch caused the reported directional-light shadow-query panic.
     for (render_entity, visibility, (point, spot, directional, _rect)) in &active_source_lights {
         if !visibility.get() { continue; }
         active_lights.insert(render_entity);
@@ -971,6 +973,8 @@ pub fn extract_lights(
             RenderShadowMapVisibleEntities,
         )>();
     }
+    // EXPERIMENTAL FIX: retire stale extracted lights and their view associations
+    // together, so shadow rendering cannot retain a light after its tables retire.
     for entity in &existing_extracted_lights {
         if !active_lights.contains(&entity) {
             commands.entity(entity).remove::<(
