@@ -195,7 +195,6 @@ impl AssetServer {
         self.read_infos().watching_for_changes
     }
 
-
     /// Registers a new [`AssetLoader`]. [`AssetLoader`]s must be registered before they can be used.
     pub fn register_loader<L: AssetLoader>(&self, loader: L) {
         self.write_loaders().push(loader);

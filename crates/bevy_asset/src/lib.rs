@@ -184,7 +184,6 @@ mod reflect;
 mod render_asset;
 mod server;
 
-
 pub use assets::*;
 pub use bevy_asset_macros::{Asset, VisitAssetDependencies};
 use bevy_diagnostic::{Diagnostic, DiagnosticsStore, RegisterDiagnostic};
@@ -437,7 +436,6 @@ impl Plugin for AssetPlugin {
                     .chain(),
             )
             .register_diagnostic(Diagnostic::new(AssetServer::STARTED_LOAD_COUNT));
-
     }
 }
 
@@ -629,7 +627,6 @@ impl AssetApp for App {
         source: AssetSourceBuilder,
     ) -> &mut Self {
         let id = id.into();
-
         if self.world().get_resource::<AssetServer>().is_some() {
             error!("{} must be registered before `AssetPlugin` (typically added as part of `DefaultPlugins`)", id);
         }
@@ -673,7 +670,6 @@ impl AssetApp for App {
                     Arc::new(AssetIndexAllocator::default()),
                 ));
         }
-
         self.insert_resource(assets)
             .allow_ambiguous_resource::<Assets<A>>()
             .add_message::<AssetEvent<A>>()

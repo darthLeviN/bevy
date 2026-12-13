@@ -93,7 +93,6 @@ pub struct App {
     /// [`ScheduleRunnerPlugin`]: https://docs.rs/bevy/latest/bevy/app/struct.ScheduleRunnerPlugin.html
     pub(crate) runner: RunnerFn,
     fallback_error_handler: Option<ErrorHandler>,
-
 }
 
 impl Debug for App {
@@ -152,7 +151,6 @@ impl App {
             },
             runner: Box::new(run_once),
             fallback_error_handler: None,
-
         }
     }
 
