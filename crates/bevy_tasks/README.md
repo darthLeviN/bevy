@@ -31,6 +31,14 @@ Upstream directly uses standard-library locks, which can call forbidden
 `Atomics.wait` when a browser page contends with a worker during nested scopes.
 No executor lock-customization API is available in that version.
 
+The browser application Cargo graphs must also patch `bevy_platform` to the live
+engine source. A registry copy at the same version can otherwise supply its
+standard mutex to this adapted executor even when `web` and atomic compiler
+features are enabled. The WebGPU and WebGL application manifests apply that
+patch; `wasm_threads` explicitly enables `bevy_platform/web`. Source-selection
+checks must inspect the platform crate actually used by the browser build, not
+only its feature flags or the engine checkout.
+
 On atomic browser builds the platform locks use try-acquisition and spin on the
 page, while workers retain standard blocking and poisoning semantics. This is
 only safe for short critical sections released by independently progressing

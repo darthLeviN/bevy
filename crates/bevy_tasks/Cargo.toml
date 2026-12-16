@@ -22,7 +22,7 @@ multi_threaded = [
 
 # Experimental shared-memory Web Workers. Requires an atomics-enabled standard
 # library. Await init_web_thread_pools before running schedules on a regular page.
-wasm_threads = ["multi_threaded", "dep:wasm_thread", "dep:wasm-bindgen-futures"]
+wasm_threads = ["multi_threaded", "bevy_platform/web", "dep:wasm_thread", "dep:wasm-bindgen-futures"]
 
 # Uses the engine-owned async-executor adaptation on every target.
 # This backend is incompatible with `no_std` targets.
