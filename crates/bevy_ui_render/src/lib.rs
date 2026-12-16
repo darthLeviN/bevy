@@ -2355,6 +2355,92 @@ pub fn queue_uinodes(
 #[derive(Resource, Default)]
 pub struct ImageNodeBindGroups {
     pub values: HashMap<AssetId<Image>, BindGroup>,
+    signatures: HashMap<AssetId<Image>, ImageBindingSignature>,
+}
+
+type ImageBindingSignature = (TextureViewId, SamplerId);
+
+/// Whether a cached image binding still refers to the currently prepared resources.
+pub fn image_binding_is_current<T: PartialEq>(cached: Option<T>, current: Option<T>) -> bool {
+    matches!((cached, current), (Some(cached), Some(current)) if cached == current)
+}
+
+/// Whether an image event invalidates a cached binding.
+pub fn image_binding_should_invalidate<T: PartialEq>(
+    event: &AssetEvent<Image>,
+    cached: Option<T>,
+    current: Option<T>,
+) -> bool {
+    match event {
+        AssetEvent::Modified { .. } => !image_binding_is_current(cached, current),
+        AssetEvent::Removed { .. } | AssetEvent::Unused { .. } => true,
+        AssetEvent::Added { .. } | AssetEvent::LoadedWithDependencies { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod image_binding_tests {
+    use super::{image_binding_is_current, image_binding_should_invalidate};
+    use bevy_asset::{AssetEvent, AssetId};
+
+    #[test]
+    fn image_bindings_require_both_current_resource_identities() {
+        let cached = Some((1_u64, 2_u64));
+        assert!(image_binding_is_current(cached, Some((1, 2))));
+        assert!(!image_binding_is_current(cached, Some((3, 2))));
+        assert!(!image_binding_is_current(cached, Some((1, 3))));
+        assert!(!image_binding_is_current(cached, None));
+        assert!(!image_binding_is_current(None, Some((1, 2))));
+        assert!(!image_binding_is_current::<(u64, u64)>(None, None));
+    }
+
+    #[test]
+    fn image_events_invalidate_only_when_required() {
+        let id = AssetId::default();
+        let signature = Some((1_u64, 2_u64));
+        assert!(!image_binding_should_invalidate(&AssetEvent::Modified { id }, signature, signature));
+        assert!(image_binding_should_invalidate(&AssetEvent::Modified { id }, signature, Some((3, 2))));
+        assert!(image_binding_should_invalidate(&AssetEvent::Modified { id }, signature, Some((1, 3))));
+        assert!(image_binding_should_invalidate(&AssetEvent::Modified { id }, signature, None));
+        assert!(image_binding_should_invalidate(&AssetEvent::Removed { id }, signature, signature));
+        assert!(image_binding_should_invalidate(&AssetEvent::Unused { id }, signature, signature));
+        assert!(!image_binding_should_invalidate(&AssetEvent::Added { id }, signature, signature));
+        assert!(!image_binding_should_invalidate(&AssetEvent::LoadedWithDependencies { id }, signature, signature));
+    }
+}
+
+fn image_binding_signature(image: &GpuImage) -> ImageBindingSignature {
+    (image.texture_view.id(), image.sampler.id())
+}
+
+fn invalidate_image_binding(
+    event: &AssetEvent<Image>,
+    gpu_images: &RenderAssets<GpuImage>,
+    values: &mut HashMap<AssetId<Image>, BindGroup>,
+    signatures: &mut HashMap<AssetId<Image>, ImageBindingSignature>,
+) {
+    let id = match event {
+        AssetEvent::Modified { id } | AssetEvent::Removed { id } | AssetEvent::Unused { id } => id,
+        AssetEvent::Added { .. } | AssetEvent::LoadedWithDependencies { .. } => return,
+    };
+    if image_binding_should_invalidate(
+        event,
+        signatures.get(id).cloned(),
+        gpu_images.get(*id).map(image_binding_signature),
+    ) {
+        values.remove(id);
+        signatures.remove(id);
+    }
+}
+
+impl ImageNodeBindGroups {
+    fn track_image(&mut self, id: AssetId<Image>, image: &GpuImage) {
+        let signature = image_binding_signature(image);
+        if !image_binding_is_current(self.signatures.get(&id).cloned(), Some(signature.clone())) {
+            self.values.remove(&id);
+        }
+        self.signatures.insert(id, signature);
+    }
 }
 
 pub fn prepare_uinodes(
@@ -2374,17 +2460,9 @@ pub fn prepare_uinodes(
     ui_anti_alias: Query<&UiAntiAlias>,
     mut previous_len: Local<usize>,
 ) {
-    // If an image has changed, the GpuImage has (probably) changed
     for event in &events.images {
-        match event {
-            AssetEvent::Added { .. } |
-            AssetEvent::Unused { .. } |
-            // Images don't have dependencies
-            AssetEvent::LoadedWithDependencies { .. } => {}
-            AssetEvent::Modified { id } | AssetEvent::Removed { id } => {
-                image_bind_groups.values.remove(id);
-            }
-        };
+        let groups = &mut *image_bind_groups;
+        invalidate_image_binding(event, &gpu_images, &mut groups.values, &mut groups.signatures);
     }
 
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
@@ -2450,6 +2528,7 @@ pub fn prepare_uinodes(
                         };
                         batches.push((item.entity(), new_batch));
 
+                        image_bind_groups.track_image(extracted_uinode.image, gpu_image);
                         image_bind_groups
                             .values
                             .entry(extracted_uinode.image)
@@ -2479,6 +2558,7 @@ pub fn prepare_uinodes(
                         batch_image_handle = Some(extracted_uinode.image);
                         existing_batch.1.image = extracted_uinode.image;
 
+                        image_bind_groups.track_image(extracted_uinode.image, gpu_image);
                         image_bind_groups
                             .values
                             .entry(extracted_uinode.image)

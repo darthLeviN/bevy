@@ -101,6 +101,17 @@ impl Default for UiTextureSliceMeta {
 #[derive(Resource, Default)]
 pub struct UiTextureSliceImageBindGroups {
     pub values: HashMap<AssetId<Image>, BindGroup>,
+    signatures: HashMap<AssetId<Image>, ImageBindingSignature>,
+}
+
+impl UiTextureSliceImageBindGroups {
+    fn track_image(&mut self, id: AssetId<Image>, image: &GpuImage) {
+        let signature = image_binding_signature(image);
+        if !image_binding_is_current(self.signatures.get(&id).cloned(), Some(signature.clone())) {
+            self.values.remove(&id);
+        }
+        self.signatures.insert(id, signature);
+    }
 }
 
 #[derive(Resource)]
@@ -487,17 +498,9 @@ pub fn prepare_ui_slices(
     events: Res<SpriteAssetEvents>,
     mut previous_len: Local<usize>,
 ) {
-    // If an image has changed, the GpuImage has (probably) changed
     for event in &events.images {
-        match event {
-            AssetEvent::Added { .. } |
-            AssetEvent::Unused { .. } |
-            // Images don't have dependencies
-            AssetEvent::LoadedWithDependencies { .. } => {}
-            AssetEvent::Modified { id } | AssetEvent::Removed { id } => {
-                image_bind_groups.values.remove(id);
-            }
-        };
+        let groups = &mut *image_bind_groups;
+        invalidate_image_binding(event, &gpu_images, &mut groups.values, &mut groups.signatures);
     }
 
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
@@ -558,6 +561,7 @@ pub fn prepare_ui_slices(
 
                             batches.push((item.entity(), new_batch));
 
+                            image_bind_groups.track_image(texture_slices.image, gpu_image);
                             image_bind_groups
                                 .values
                                 .entry(texture_slices.image)
@@ -588,6 +592,7 @@ pub fn prepare_ui_slices(
                             batch_image_size = gpu_image.size_2d().as_vec2();
                             existing_batch.1.image = texture_slices.image;
 
+                            image_bind_groups.track_image(texture_slices.image, gpu_image);
                             image_bind_groups
                                 .values
                                 .entry(texture_slices.image)
