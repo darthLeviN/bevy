@@ -519,11 +519,15 @@ fn run_render_schedule(world: &mut World) {
 }
 
 fn run_render_schedule_inner(world: &mut World) {
+    let frame_capture = diagnostic::frame_timings::begin(world);
+    diagnostic::prepare_cpu_profiling(world);
     world.resource_scope(|world, order: Mut<RenderScheduleOrder>| {
         for &label in &order.labels {
             let _ = world.try_run_schedule(label);
         }
     });
+    diagnostic::finish_cpu_render_frame(world);
+    diagnostic::frame_timings::end(world, frame_capture);
 }
 
 fn send_time(time_sender: Res<TimeSender>) {

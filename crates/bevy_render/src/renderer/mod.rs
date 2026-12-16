@@ -88,11 +88,16 @@ pub fn render_system(
     )>,
     screenshot_state: &mut SystemState<SubmitScreenshotCommandsState>,
 ) {
+    crate::diagnostic::frame_timings::boundary(world, 1);
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
+    let cpu_timings = world.get_resource::<crate::diagnostic::RenderCpuTimings>()
+        .filter(|timings| timings.is_enabled()).cloned();
     world.run_schedule(RenderGraph);
+    crate::diagnostic::frame_timings::boundary(world, 2);
 
+    let submit_start = cpu_timings.as_ref().map(|_| bevy_platform::time::Instant::now());
     {
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
@@ -105,7 +110,12 @@ pub fn render_system(
 
         render_queue.submit([encoder.finish()]);
     }
+    crate::diagnostic::frame_timings::boundary(world, 3);
+    if let (Some(timings), Some(start)) = (&cpu_timings, submit_start) {
+        timings.append_submit_interval(start, bevy_platform::time::Instant::now());
+    }
 
+    let present_start = cpu_timings.as_ref().map(|_| bevy_platform::time::Instant::now());
     {
         #[cfg(feature = "trace")]
         let _span = info_span!("present_frames").entered();
@@ -135,6 +145,10 @@ pub fn render_system(
     }
 
     crate::view::screenshot::collect_screenshots(world);
+    if let (Some(timings), Some(start)) = (&cpu_timings, present_start) {
+        timings.append_present_interval(start, bevy_platform::time::Instant::now());
+    }
+    crate::diagnostic::frame_timings::boundary(world, 4);
 }
 
 wgpu_wrapper! {

@@ -18,7 +18,9 @@ use wgpu::{
 
 use crate::renderer::{wgpu_wrapper, RenderAdapterInfo, RenderDevice, RenderQueue};
 
-use super::RecordDiagnostics;
+use super::{RecordDiagnostics, RenderCpuInterval, RenderCpuTimings};
+#[cfg(test)]
+use super::RenderCpuSpan;
 
 // buffer offset must be divisible by 256, so this constant must be divisible by 32 (=256/8)
 const MAX_TIMESTAMP_QUERIES: u32 = 256;
@@ -31,6 +33,7 @@ struct DiagnosticsRecorderInternal {
     timestamp_period_ns: f32,
     features: Features,
     current_frame: Mutex<FrameData>,
+    cpu_path_names: Mutex<CpuPathNames>,
     submitted_frames: Vec<FrameData>,
     finished_frames: Vec<FrameData>,
     #[cfg(feature = "tracing-tracy")]
@@ -68,6 +71,7 @@ impl DiagnosticsRecorder {
                     #[cfg(feature = "tracing-tracy")]
                     tracy_gpu_context.clone(),
                 )),
+                cpu_path_names: Mutex::new(CpuPathNames::default()),
                 submitted_frames: Vec::new(),
                 finished_frames: Vec::new(),
                 #[cfg(feature = "tracing-tracy")]
@@ -156,6 +160,27 @@ impl DiagnosticsRecorder {
     /// Should be called before [`DiagnosticsRecorder::finish_frame`].
     pub fn resolve(&mut self, encoder: &mut CommandEncoder) {
         self.current_frame_mut().resolve(encoder);
+    }
+
+    /// Publishes numeric CPU intervals using retained scratch storage. Display
+    /// paths are registered only when a previously unseen static path appears.
+    pub(crate) fn write_cpu_spans(&self, timings: &RenderCpuTimings) {
+        let frame = self.current_frame_lock();
+        let mut names = self.0.cpu_path_names.lock().expect("lock poisoned");
+
+        names.intervals.clear();
+        let capacity = names.intervals.capacity();
+        for span in &frame.closed_spans {
+            let (Some(start), Some(end)) = (span.begin_instant, span.end_instant) else { continue; };
+            let name_id = names.numeric(&frame.path_components[span.path_range.clone()], timings);
+            names.intervals.push(RenderCpuInterval {
+                name_id,
+                start_ns: bevy_ecs::schedule::SystemExecutionTimings::timestamp(start),
+                end_ns: bevy_ecs::schedule::SystemExecutionTimings::timestamp(end),
+            });
+        }
+        if names.intervals.capacity() != capacity { timings.note_buffer_growth(); }
+        timings.append_numeric_intervals(names.intervals.drain(..));
     }
 
     /// Finishes recording diagnostics for the current frame.
@@ -262,6 +287,82 @@ struct SpanRecord {
     begin_instant: Option<Instant>,
     end_instant: Option<Instant>,
     pipeline_statistics_index: Option<u32>,
+}
+
+struct CpuPathNames {
+    #[cfg(test)]
+    entries: alloc::collections::BTreeMap<Vec<(usize, usize)>, Arc<str>>,
+    numeric_entries: alloc::collections::BTreeMap<Vec<(usize, usize)>, usize>,
+    intervals: Vec<RenderCpuInterval>,
+    key: Vec<(usize, usize)>,
+}
+
+impl Default for CpuPathNames {
+    fn default() -> Self {
+        Self {
+            #[cfg(test)]
+            entries: Default::default(),
+            numeric_entries: Default::default(),
+            intervals: Vec::with_capacity(1024),
+            key: Vec::with_capacity(16),
+        }
+    }
+}
+
+impl CpuPathNames {
+    fn numeric(&mut self, path: &[Cow<'static, str>], timings: &RenderCpuTimings) -> usize {
+        self.key.clear();
+        for component in path {
+            match component {
+                Cow::Borrowed(label) => self.key.push((label.as_ptr() as usize, label.len())),
+                // Dynamic owned labels have no stable numeric producer identity.
+                Cow::Owned(_) => {
+                    timings.note_path_format(true);
+                    return timings.register_name(path.join("/").into());
+                }
+            }
+        }
+        if let Some(&id) = self.numeric_entries.get(self.key.as_slice()) { return id; }
+        timings.note_path_format(false);
+        let id = timings.register_name(path.join("/").into());
+        self.numeric_entries.insert(self.key.clone(), id);
+        id
+    }
+
+    #[cfg(test)]
+    fn get(&mut self, path: &[Cow<'static, str>]) -> Arc<str> {
+        self.key.clear();
+        for component in path {
+            match component {
+                Cow::Borrowed(label) => self.key.push((label.as_ptr() as usize, label.len())),
+                // Owned labels can be freed and their addresses reused; never cache by address.
+                Cow::Owned(_) => return path.join("/").into(),
+            }
+        }
+        if let Some(name) = self.entries.get(self.key.as_slice()) {
+            return name.clone();
+        }
+        if self.entries.len() == 4096 {
+            self.entries.clear();
+        }
+        let name: Arc<str> = path.join("/").into();
+        self.entries.insert(self.key.clone(), name.clone());
+        name
+    }
+}
+
+#[cfg(test)]
+fn collect_cpu_spans(paths: &[Cow<'static, str>], spans: &[SpanRecord], names: &mut CpuPathNames) -> Vec<RenderCpuSpan> {
+    spans.iter().filter_map(|span| {
+        let (Some(start), Some(end)) = (span.begin_instant, span.end_instant) else {
+            return None;
+        };
+        Some(RenderCpuSpan {
+            system_id: 0, name: names.get(&paths[span.path_range.clone()]),
+            start,
+            end,
+        })
+    }).collect()
 }
 
 struct FrameData {
@@ -939,6 +1040,47 @@ pub enum PassKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_span_export_uses_real_closed_intervals_and_paths() {
+        let start = Instant::now();
+        let end = start + core::time::Duration::from_millis(2);
+        let record = |range, begin, end| SpanRecord {
+            thread_id: thread::current().id(),
+            path_range: range,
+            pass_kind: None,
+            begin_timestamp_index: None,
+            end_timestamp_index: None,
+            begin_instant: begin,
+            end_instant: end,
+            pipeline_statistics_index: None,
+        };
+        let spans = collect_cpu_spans(
+            &[Cow::Borrowed("camera"), Cow::Borrowed("opaque")],
+            &[record(0..2, Some(start), Some(end)), record(0..1, Some(start), None)],
+            &mut CpuPathNames::default(),
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name.as_ref(), "camera/opaque");
+        assert_eq!(spans[0].start, start);
+        assert_eq!(spans[0].end, end);
+    }
+
+    #[test]
+    fn cpu_path_names_reuse_static_paths_and_handle_owned_labels() {
+        let mut names = CpuPathNames::default();
+        let path = [Cow::Borrowed("camera"), Cow::Borrowed("opaque")];
+        let first = names.get(&path);
+        assert!(Arc::ptr_eq(&first, &names.get(&path)));
+        assert_eq!(names.get(&[Cow::Borrowed("camera"), Cow::Owned("dynamic".into())]).as_ref(), "camera/dynamic");
+        assert_eq!(names.entries.len(), 1);
+        names.entries.clear();
+        for i in 0..4096 {
+            names.entries.insert(alloc::vec![(i, 1)], Arc::from("test"));
+        }
+        assert_eq!(names.get(&[Cow::Borrowed("new static path")]).as_ref(), "new static path");
+        assert_eq!(names.entries.len(), 1);
+    }
 
     #[test]
     fn pass_queries_require_only_base_feature_and_reserve_atomic_pairs() {

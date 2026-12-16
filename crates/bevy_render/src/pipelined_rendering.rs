@@ -200,7 +200,9 @@ impl Plugin for PipelinedRenderingPlugin {
                         #[cfg(feature = "trace")]
                         let _sub_app_span =
                             bevy_log::info_span!("sub app", name = ?RenderApp).entered();
+                        let frame_capture = crate::diagnostic::frame_timings::begin(render_app.world_mut());
                         render_app.update();
+                        crate::diagnostic::frame_timings::end(render_app.world_mut(), frame_capture);
                     }
 
                     if render_to_app_sender.send_blocking(render_app).is_err() {
@@ -217,17 +219,22 @@ impl Plugin for PipelinedRenderingPlugin {
 // This function waits for the rendering world to be received,
 // runs extract, and then sends the rendering world back to the render thread.
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
+    let cpu_timings = app_world.get_resource::<crate::diagnostic::RenderCpuTimings>().cloned();
     app_world.resource_scope(|world, main_thread_executor: Mut<MainThreadExecutor>| {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
             // we use a scope here to run any main thread tasks that the render world still needs to run
             // while we wait for the render world to be received.
-            if let Some(mut render_app) = ComputeTaskPool::get()
+            let sync_start = cpu_timings.as_ref().and_then(|timings| timings.begin_render_sync());
+            let received = ComputeTaskPool::get()
                 .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
                     s.spawn(async { render_channels.recv().await });
                 })
                 .pop()
-                .unwrap()
-            {
+                .unwrap();
+            if let (Some(timings), Some(start)) = (&cpu_timings, sync_start) {
+                timings.end_render_sync(Some(start), bevy_platform::time::Instant::now());
+            }
+            if let Some(mut render_app) = received {
                 render_app.extract(world);
 
                 render_channels.send_blocking(render_app);
