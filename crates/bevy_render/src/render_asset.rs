@@ -80,6 +80,11 @@ pub trait RenderAsset: Send + Sync + 'static + Sized {
         previous_asset: Option<&Self>,
     ) -> Result<Self, PrepareAssetError<Self::SourceAsset>>;
 
+    /// Completes deferred GPU work after both preparation loops and before
+    /// systems ordered after `prepare_assets::<Self>` can run. Implementations
+    /// must also flush before any intermediate operation that depends on that work.
+    fn finish_prepare_batch(_param: &mut SystemParamItem<Self::Param>) {}
+
     /// Called whenever the [`RenderAsset::SourceAsset`] has been removed.
     ///
     /// You can implement this method if you need to access ECS data (via
@@ -478,6 +483,8 @@ pub fn prepare_assets<A: RenderAsset>(
             }
         }
     }
+
+    A::finish_prepare_batch(&mut param);
 
     if bpf.exhausted() && !prepare_next_frame.assets.is_empty() {
         debug!(
