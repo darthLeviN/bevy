@@ -520,6 +520,70 @@ fn centered_contain_mask_composites_alpha_without_tinting_or_repeating() {
 
 #[test]
 #[ignore = "requires a real wgpu adapter"]
+fn backdrop_blur_samples_color_outside_its_clip_and_preserves_rounded_corners() {
+    use super::{backdrop_passes, composite_clip};
+    use crate::ui_filter::BackdropBlur;
+    use bevy_ui::{CalculatedClip, ResolvedBorderRadius};
+
+    let (device, queue, shader, layout, pipeline_layout) = effect_fixture();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let size = UVec2::splat(10);
+    let viewport = Rect::new(1.0, 1.0, 10.0, 10.0);
+    let mut clip = CalculatedClip::default();
+    // Node is [1, 9) in target coordinates. An ancestor clips its right edge at x=6.
+    clip.push_rect(Rect::new(0.0, 0.0, 5.0, 8.0), Affine2::IDENTITY);
+    let blur = BackdropBlur {
+        sigma: 2.0, size: Vec2::splat(8.0),
+        radius: ResolvedBorderRadius {
+            top_left: Vec2::splat(4.0), top_right: Vec2::splat(4.0),
+            bottom_right: Vec2::splat(4.0), bottom_left: Vec2::splat(4.0),
+        },
+        inverse: Affine2::from_translation(Vec2::splat(-4.0)),
+        clip, camera: Entity::PLACEHOLDER, stack_index: 0,
+    };
+    let (bounds, vertices) = composite_clip(&blur.clip, viewport.min, viewport, size);
+    let passes = backdrop_passes(&blur, viewport, viewport.min, bounds);
+    let source = texture(&device, format, size);
+    let scratch = texture(&device, format, passes.scratch_size);
+    let target = texture(&device, format, size);
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    let pixels: Vec<_> = (0..100).flat_map(|i| if i % 10 < 6 { RED } else { BLUE }).collect();
+    upload(&queue, &source, &pixels);
+    let source_view = source.create_view(&Default::default());
+    let scratch_view = scratch.create_view(&Default::default());
+    let target_view = target.create_view(&Default::default());
+    let pipeline = pipeline(&device, &pipeline_layout, &shader, format, None);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    draw(&device, &mut encoder, &layout, &pipeline, [&source_view; 3], &scratch_view,
+        passes.scratch_size, &passes.horizontal, None, None);
+    draw(&device, &mut encoder, &layout, &pipeline, [&scratch_view, &scratch_view, &source_view],
+        &target_view, size, &passes.composite, None, Some(&vertices));
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("backdrop blur regression readback"), size: 256 * 10,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo {
+        buffer: &readback, layout: wgpu::TexelCopyBufferLayout { bytes_per_row: Some(256), ..Default::default() },
+    }, target.size());
+    queue.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    let (sender, receiver) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| { sender.send(result).unwrap(); });
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    receiver.recv().unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    let pixel = |x: usize, y: usize| &mapped[y * 256 + x * 4..y * 256 + x * 4 + 4];
+    let blurred = pixel(5, 5);
+    assert!(blurred[0] < 255 && blurred[2] > 0);
+    assert_eq!(blurred[3], 255);
+    assert_eq!(pixel(6, 5), BLUE);
+    assert_eq!(pixel(1, 1), RED);
+    assert_eq!(pixel(5, 0), RED);
+}
+
+#[test]
+#[ignore = "requires a real wgpu adapter"]
 fn composite_respects_rotated_and_polygon_ancestor_clips() {
     use crate::ui_filter::ExtractedUiMask;
     use bevy_math::{Affine2, Mat2};

@@ -8,11 +8,18 @@ use bevy_ecs::{
     system::SystemParam,
 };
 use bevy_image::Image;
-use bevy_math::{Affine2, Rect, Vec2};
+use bevy_math::{Affine2, FloatOrd, Rect, Vec2};
 
-use bevy_render::{sync_world::MainEntity, Extract};
+use bevy_render::{
+    render_phase::{DrawFunctions, PhaseItemExtraIndex, ViewSortedRenderPhases},
+    render_resource::CachedRenderPipelineId,
+    sync_world::MainEntity,
+    view::ExtractedView,
+    Extract,
+};
 use bevy_ui::{
-    BackgroundRepeat, CalculatedClip, ComputedNode, Display, Node, UiFilter, UiFilterOperation,
+    BackgroundRepeat, CalculatedClip, ComputedNode, ComputedStackIndex, ComputedUiTargetCamera,
+    Display, Node, ResolvedBorderRadius, UiBackdropBlur, UiFilter, UiFilterOperation,
     UiGlobalTransform, UiMask, UiMaskRaster, UiMaskSize, UiOpacity, UiStack,
 };
 
@@ -20,8 +27,81 @@ use crate::{
     box_shadow::ExtractedBoxShadows, clipping::ClipMesh, gradient::ExtractedGradients,
     ui_material::UiMaterial, ui_material_pipeline::ExtractedUiMaterialNodes,
     ui_texture_slice_pipeline::ExtractedUiTextureSlices, ExtractedUiItem, ExtractedUiNode,
-    ExtractedUiNodes,
+    stack_z_offsets, DrawUi, ExtractedUiNodes, TransparentUi, UiCameraMap, UiCameraView,
 };
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BackdropBlur {
+    pub sigma: f32,
+    pub size: Vec2,
+    pub radius: ResolvedBorderRadius,
+    pub inverse: Affine2,
+    pub clip: CalculatedClip,
+    pub(super) camera: Entity,
+    pub(super) stack_index: u32,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct ExtractedBackdropBlurs(pub EntityHashMap<BackdropBlur>);
+
+fn backdrop_sigma(value: f32, scale: f32) -> Option<f32> {
+    if !value.is_finite() || !scale.is_finite() || scale <= 0.0 { return None; }
+    let sigma = (value * scale).min(100.0);
+    (sigma > 0.0).then_some(sigma)
+}
+
+pub(crate) fn extract_backdrop_blurs(
+    mut extracted: ResMut<ExtractedBackdropBlurs>,
+    mut next: Local<EntityHashMap<BackdropBlur>>,
+    cameras: Extract<UiCameraMap>,
+    nodes: Extract<Query<(
+        Entity, &UiBackdropBlur, &ComputedNode, &ComputedStackIndex, &UiGlobalTransform,
+        &ComputedUiTargetCamera, &InheritedVisibility, &Node, Option<&CalculatedClip>,
+    )>>,
+) {
+    let mut mapper = cameras.get_mapper();
+    next.clear();
+    for (entity, blur, computed, stack, transform, camera, visibility, node, clip) in &nodes {
+        if !filter_group_is_renderable(true, Some(computed), Some(visibility), Some(node), clip) { continue; }
+        let size = computed.size();
+        if !size.is_finite() || size.min_element() <= 0.0 { continue; }
+        let Some(sigma) = backdrop_sigma(blur.0, computed.inverse_scale_factor().recip()) else { continue; };
+        let Some(inverse) = transform.try_inverse().filter(|inverse| inverse.is_finite()) else { continue; };
+        let Some(camera) = mapper.map(camera) else { continue; };
+        let clip = clip.cloned().unwrap_or_default().with_rect(Rect::from_center_size(Vec2::ZERO, size), transform);
+        next.insert(entity, BackdropBlur {
+            sigma, size, radius: computed.border_radius(), inverse, clip, camera, stack_index: stack.0,
+        });
+    }
+    if extracted.0 != *next { core::mem::swap(&mut extracted.0, &mut *next); }
+}
+
+pub(crate) fn queue_backdrop_blurs(
+    blurs: Res<ExtractedBackdropBlurs>,
+    cameras: Query<&UiCameraView>,
+    views: Query<&ExtractedView>,
+    draw_functions: Res<DrawFunctions<TransparentUi>>,
+    mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
+) {
+    if blurs.0.is_empty() { return; }
+    let draw_function = draw_functions.read().id::<DrawUi>();
+    for (&entity, blur) in &blurs.0 {
+        let Ok(camera) = cameras.get(blur.camera) else { continue; };
+        let Ok(view) = views.get(camera.0) else { continue; };
+        let Some(phase) = phases.get_mut(&view.retained_view_entity) else { continue; };
+        // A paint-free phase item is also a batching barrier. The phase key
+        // includes the main entity, so no render entity allocation is needed.
+        phase.add_transient(TransparentUi {
+            entity: (Entity::PLACEHOLDER, entity.into()),
+            sort_key: FloatOrd(blur.stack_index as f32 + stack_z_offsets::BACKDROP_BLUR),
+            pipeline: CachedRenderPipelineId::INVALID,
+            draw_function,
+            batch_range: 0..0,
+            extra_index: PhaseItemExtraIndex::None,
+            indexed: false,
+        });
+    }
+}
 
 /// Render-world description of one filtered UI subtree.
 ///
@@ -633,6 +713,16 @@ mod tests {
                 assert_eq!(filters.same_group(*a, *b), expected);
             }
         }
+    }
+
+    #[test]
+    fn backdrop_sigma_scales_and_disables_invalid_inputs() {
+        assert_eq!(backdrop_sigma(8.0, 1.5), Some(12.0));
+        assert_eq!(backdrop_sigma(75.0, 2.0), Some(100.0));
+        for value in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(backdrop_sigma(value, 1.0), None);
+        }
+        assert_eq!(backdrop_sigma(8.0, f32::NAN), None);
     }
 
     #[test]

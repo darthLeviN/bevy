@@ -7,7 +7,7 @@ use bevy_math::{Rect, UVec2, Vec2, Vec3, Vec4};
 use bevy_render::render_resource::ShaderType;
 use bevy_ui::{BackgroundRepeat, UiFilterOperation};
 
-use crate::ui_filter::ExtractedUiMask;
+use crate::ui_filter::{BackdropBlur, ExtractedUiMask};
 use smallvec::SmallVec;
 
 pub(super) fn css_drop_shadow_sigma(length: f32, scale: f32) -> f32 {
@@ -75,6 +75,43 @@ pub(super) struct Params {
     mask_box_size: Vec2,
     capture_origin: Vec2,
     mask_repeat: u32,
+    radius_x: Vec4,
+    radius_y: Vec4,
+}
+
+pub(super) struct BackdropPasses {
+    pub scratch_size: UVec2,
+    pub horizontal: Params,
+    pub composite: Params,
+}
+
+pub(super) fn backdrop_passes(blur: &BackdropBlur, area: Rect, view_origin: Vec2, bounds: Rect) -> BackdropPasses {
+    let support = gaussian_support(blur.sigma);
+    // Vertical taps require a halo of horizontal results above/below the
+    // destination. Horizontal taps read directly from the unclipped backdrop.
+    let lo = (bounds.min.floor() - Vec2::Y * support as f32).max(area.min);
+    let hi = (bounds.max.ceil() + Vec2::Y * support as f32).min(area.max);
+    let scratch_size = (hi - lo).as_uvec2();
+    let coefficients = gaussian_coefficients(blur.sigma, support);
+    let inverse = blur.inverse;
+    let local_origin = inverse.transform_point2(-view_origin);
+    let [rx, ry] = blur.radius.into();
+    BackdropPasses {
+        scratch_size,
+        horizontal: Params {
+            mode: 8, origin: lo, direction: Vec2::X, coefficients, support,
+            output_clip: Vec4::new(area.min.x, area.min.y, area.max.x, area.max.y),
+            ..Default::default()
+        },
+        composite: Params {
+            mode: 9, origin: lo, direction: Vec2::Y, coefficients, support,
+            sample_size: scratch_size.as_vec2(),
+            mask_local_x: Vec3::new(inverse.matrix2.x_axis.x, inverse.matrix2.y_axis.x, local_origin.x),
+            mask_local_y: Vec3::new(inverse.matrix2.x_axis.y, inverse.matrix2.y_axis.y, local_origin.y),
+            mask_box_size: blur.size, radius_x: Vec4::from_array(rx), radius_y: Vec4::from_array(ry),
+            ..Default::default()
+        },
+    }
 }
 
 impl Params {
@@ -91,6 +128,32 @@ impl Params {
     pub(super) fn copy_backdrop() -> Self {
         Self { mode: 7, ..Default::default() }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn backdrop_tasks_crop_to_ancestor_clip_but_sample_past_node_edges() {
+    use bevy_math::Affine2;
+    let blur = BackdropBlur {
+        sigma: 2.0,
+        size: Vec2::splat(20.0),
+        radius: Default::default(),
+        inverse: Affine2::from_translation(Vec2::new(-20.0, -25.0)),
+        clip: Default::default(),
+        camera: bevy_ecs::entity::Entity::PLACEHOLDER,
+        stack_index: 0,
+    };
+    let area = Rect::new(8.0, 10.0, 64.0, 64.0);
+    let bounds = Rect::new(20.25, 12.0, 30.0, 40.5);
+    let tasks = backdrop_passes(&blur, area, area.min, bounds);
+    assert_eq!(tasks.scratch_size, UVec2::new(10, 37));
+    assert_eq!(tasks.horizontal.origin, Vec2::new(20.0, 10.0));
+    assert_eq!(tasks.horizontal.output_clip, Vec4::new(8.0, 10.0, 64.0, 64.0));
+    assert_eq!(tasks.horizontal.direction, Vec2::X);
+    assert_eq!(tasks.composite.direction, Vec2::Y);
+    let screen_center = Vec3::new(28.0, 35.0, 1.0);
+    assert_eq!(tasks.composite.mask_local_x.dot(screen_center), 0.0);
+    assert_eq!(tasks.composite.mask_local_y.dot(screen_center), 0.0);
 }
 
 pub(super) struct ImageMaskPass {

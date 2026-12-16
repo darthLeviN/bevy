@@ -1,5 +1,15 @@
 # Bevy Render UI
 
+## Fork: backdrop blur
+
+Attach `bevy_ui::UiBackdropBlur(sigma)` to the node whose background should
+show softened content. Sigma is in logical pixels, capped at 100 physical pixels;
+nonpositive or nonfinite values disable the effect. Paint a translucent tint on
+the node so the backdrop remains visible. The two-pass blur samples the preceding
+camera color before the node's own paint, then clips to its rounded border box
+and inherited clips. Inside an isolated group, only that group's backdrop is
+available. This is a render effect, not a layout or picking component.
+
 ## Fork: subtree filters (experimental)
 
 `bevy_ui::UiFilter` attaches an ordered list of operations to an existing UI node.

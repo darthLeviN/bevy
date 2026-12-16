@@ -17,6 +17,8 @@ struct Params {
     mask_box_size: vec2<f32>,
     capture_origin: vec2<f32>,
     mask_repeat: u32,
+    radius_x: vec4<f32>,
+    radius_y: vec4<f32>,
 };
 
 @group(0) @binding(0) var source_texture: texture_2d<f32>;
@@ -167,6 +169,43 @@ fn image_mask_alpha(p: vec2<f32>) -> f32 {
     return mix(top, bottom, t.y);
 }
 
+// Backdrop tasks convolve premultiplied RGBA in the surface's own format and
+// compositing space. Integer taps preserve HDR and avoid filterable-format requirements.
+fn color_tap(pixel: vec2<i32>, lo: vec2<i32>, hi: vec2<i32>) -> vec4<f32> {
+    return textureLoad(source_texture, clamp(pixel, lo, hi), 0);
+}
+
+fn blur_color(pixel: vec2<i32>, lo: vec2<i32>, hi: vec2<i32>) -> vec4<f32> {
+    var weight = params.coefficients.x;
+    var ratio = params.coefficients.y;
+    let ratio_step = ratio * ratio;
+    var result = color_tap(pixel, lo, hi) * weight;
+    for (var i = 1u; i <= params.support; i++) {
+        weight *= ratio;
+        if weight == 0.0 { break; }
+        ratio *= ratio_step;
+        let delta = i32(i) * vec2<i32>(params.direction);
+        result += (color_tap(pixel - delta, lo, hi) + color_tap(pixel + delta, lo, hi)) * weight;
+    }
+    return result;
+}
+
+// Same corner order and local elliptical geometry as the UI node shader.
+fn rounded_backdrop_coverage(p: vec2<f32>) -> f32 {
+    let position = vec3(p, 1.0);
+    let local = vec2(dot(params.mask_local_x, position), dot(params.mask_local_y, position));
+    let rx = select(params.radius_x.xy, params.radius_x.wz, local.y > 0.0);
+    let ry = select(params.radius_y.xy, params.radius_y.wz, local.y > 0.0);
+    let radius = select(vec2(rx.x, ry.x), vec2(rx.y, ry.y), local.x > 0.0);
+    let q = abs(local) - 0.5 * params.mask_box_size + radius;
+    if min(radius.x, radius.y) <= 0.0 || min(q.x, q.y) <= 0.0 { return 1.0; }
+    let scaled = q / radius;
+    let gradient = scaled / radius * sign(local);
+    let world_gradient = gradient.x * params.mask_local_x.xy + gradient.y * params.mask_local_y.xy;
+    let width = max(length(world_gradient), 1e-6);
+    return clamp(0.5 + (1.0 - dot(scaled, scaled)) / (2.0 * width), 0.0, 1.0);
+}
+
 @fragment
 fn fragment(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let p = frag.xy;
@@ -177,6 +216,17 @@ fn fragment(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4(blur(p));
     }
     let pixel = vec2<i32>(p);
+    if params.mode == 8u {
+        return blur_color(pixel + vec2<i32>(params.origin), vec2<i32>(params.output_clip.xy),
+            vec2<i32>(params.output_clip.zw) - 1);
+    }
+    if params.mode == 9u {
+        let backdrop = textureLoad(backdrop_texture, pixel, 0);
+        let coverage = rounded_backdrop_coverage(p);
+        if coverage <= 0.0 { return backdrop; }
+        let blurred = blur_color(pixel - vec2<i32>(params.origin), vec2(0), vec2<i32>(params.sample_size) - 1);
+        return mix(backdrop, blurred, coverage);
+    }
     if params.mode == 7u {
         return textureLoad(backdrop_texture, pixel, 0);
     }

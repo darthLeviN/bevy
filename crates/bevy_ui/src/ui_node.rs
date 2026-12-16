@@ -3450,6 +3450,23 @@ impl From<ShadowStyle> for BoxShadow {
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize), reflect(Serialize, Deserialize))]
 pub struct InsetBoxShadow(pub Vec<ShadowStyle>);
 
+/// Blurs the rendered backdrop behind a UI node, before drawing its own paint.
+///
+/// The value is the Gaussian standard deviation in logical pixels. Non-positive
+/// and non-finite values disable the effect; the resolved value is capped at 100
+/// physical pixels. Add this to a [`Node`], with or without a background color.
+/// An opaque background hides the blur; use a translucent tint to show it.
+///
+/// The result is clipped to the node's transformed rounded border box and
+/// inherited clips. Blur reads the current camera's UI render surface, including
+/// earlier draws on that surface. Inside an isolated [`UiFilter`] subtree (or
+/// an opacity or image-mask group), it does not read outside that group's capture.
+/// This component has no effect on layout or picking.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Reflect)]
+#[reflect(Component, Debug, Default, PartialEq, Clone)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize), reflect(Serialize, Deserialize))]
+pub struct UiBackdropBlur(pub f32);
+
 /// Ordered render-only filters applied to this node and its UI descendants.
 ///
 /// Filters do not alter layout, visibility propagation, focus, picking, or the

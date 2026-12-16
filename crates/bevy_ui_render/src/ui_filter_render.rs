@@ -23,7 +23,7 @@ use bevy_render::{
 };
 use bevy_shader::Shader;
 use bevy_ui::{CalculatedClip, UiFilterOperation};
-use crate::{clipping::ClipMesh, ui_filter::FilterPaint, ExtractedUiFilters, TransparentUi, UiViewTarget};
+use crate::{clipping::ClipMesh, ui_filter::{ExtractedBackdropBlurs, FilterPaint}, ExtractedUiFilters, TransparentUi, UiViewTarget};
 
 const FULLSCREEN: [[f32; 2]; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
 
@@ -71,12 +71,13 @@ fn composite_clip(clip: &CalculatedClip, viewport_origin: Vec2, area: Rect, size
 #[derive(Clone, Debug, PartialEq)]
 enum Step {
     Draw(Range<usize>),
+    BackdropBlur(Entity),
     Filter { group: usize, children: Vec<Step> },
 }
 
 /// Filters establish render-only stacking contexts. Phase items remain associated
 /// with their original main-world entity; no UI or picking entities are created.
-fn plan(entities: &[Entity], filters: &ExtractedUiFilters, scope: Option<usize>) -> Vec<Step> {
+fn plan(entities: &[Entity], filters: &ExtractedUiFilters, scope: Option<usize>, is_backdrop: &impl Fn(usize) -> bool) -> Vec<Step> {
     let groups = &filters.groups;
     let mut steps = Vec::new();
     let mut handled = HashSet::<usize>::default();
@@ -91,8 +92,10 @@ fn plan(entities: &[Entity], filters: &ExtractedUiFilters, scope: Option<usize>)
             .map(|(i, _)| i);
         if let Some(group) = owner {
             if handled.insert(group) {
-                steps.push(Step::Filter { group, children: plan(entities, filters, Some(group)) });
+                steps.push(Step::Filter { group, children: plan(entities, filters, Some(group), is_backdrop) });
             }
+        } else if is_backdrop(index) {
+            steps.push(Step::BackdropBlur(*entity));
         } else if let Some(Step::Draw(range)) = steps.last_mut()
             && range.end == index {
             range.end += 1;
@@ -106,7 +109,7 @@ fn plan(entities: &[Entity], filters: &ExtractedUiFilters, scope: Option<usize>)
 
 fn depth(steps: &[Step]) -> usize {
     steps.iter().map(|step| match step {
-        Step::Draw(_) => 0,
+        Step::Draw(_) | Step::BackdropBlur(_) => 0,
         Step::Filter { children, .. } => 1 + depth(children),
     }).max().unwrap_or(0)
 }
@@ -146,6 +149,12 @@ struct Layer {
     other: Option<CachedTexture>,
 }
 
+struct PreparedBackdrop {
+    bounds: Rect,
+    passes: BackdropPasses,
+    clip: EffectVertices,
+}
+
 #[derive(Default)]
 struct Tasks {
     groups: HashMap<usize, Vec<ShadowPasses>>,
@@ -153,9 +162,29 @@ struct Tasks {
     clips: HashMap<usize, Vec<[f32; 2]>>,
     mask_size: UVec2,
     chain_length: usize,
+    backdrops: EntityHashMap<PreparedBackdrop>,
+    backdrop_size: UVec2,
 }
 
 impl Tasks {
+    fn prepare_backdrops(&mut self, steps: &[Step], blurs: &ExtractedBackdropBlurs, size: UVec2, viewport: Rect, device: &RenderDevice) {
+        let area = viewport.intersect(Rect::from_corners(Vec2::ZERO, size.as_vec2()));
+        if area.is_empty() { return; }
+        for step in steps {
+            match step {
+                Step::BackdropBlur(entity) => {
+                    let blur = &blurs.0[entity];
+                    let (bounds, vertices) = composite_clip(&blur.clip, viewport.min, area, size);
+                    if bounds.is_empty() || vertices.is_empty() { continue; }
+                    let passes = backdrop_passes(blur, area, viewport.min, bounds);
+                    self.backdrop_size = self.backdrop_size.max(passes.scratch_size);
+                    self.backdrops.insert(*entity, PreparedBackdrop { bounds, passes, clip: EffectVertices::new(device, &vertices) });
+                }
+                Step::Filter { children, .. } => self.prepare_backdrops(children, blurs, size, viewport, device),
+                Step::Draw(_) => {}
+            }
+        }
+    }
     /// The picture's raster grid is anchored to its paint, not its layout box
     /// or the window. A nested group contributes its filtered output as one draw.
     fn prepare_group(
@@ -199,6 +228,11 @@ impl Tasks {
                             max: local.max + viewport.min,
                         }.intersect(viewport));
                         if !rect.is_empty() { bounds = bounds.union(rect); }
+                    }
+                }
+                Step::BackdropBlur(entity) => {
+                    if let Some(backdrop) = self.backdrops.get(entity) {
+                        bounds = bounds.union(backdrop.bounds);
                     }
                 }
                 Step::Filter { group, children } => {
@@ -283,6 +317,7 @@ struct PreparedView {
     tasks: Tasks,
     clips: HashMap<usize, EffectVertices>,
     layers: Vec<Layer>,
+    backdrop_scratch: Option<CachedTexture>,
     masks: Option<[CachedTexture; 2]>,
     outputs: Vec<CachedTexture>,
     css_pipeline: CachedRenderPipelineId,
@@ -303,6 +338,7 @@ fn effect_draws<'a>(phase: &'a SortedRenderPhase<TransparentUi>, members: &'a Ha
 pub(crate) fn prepare_filters(
     mut prepared: ResMut<PreparedFilters>,
     filters: Res<ExtractedUiFilters>,
+    blurs: Res<ExtractedBackdropBlurs>,
     paint: FilterPaint,
     phases: Res<ViewSortedRenderPhases<TransparentUi>>,
     views: Query<(Entity, &ExtractedView, &UiViewTarget)>,
@@ -315,7 +351,7 @@ pub(crate) fn prepare_filters(
     mut live_views: Local<HashSet<Entity>>,
 ) {
     use bevy_ecs::change_detection::DetectChanges;
-    if filters.groups.is_empty() { prepared.0.clear(); return; }
+    if filters.groups.is_empty() && blurs.0.is_empty() { prepared.0.clear(); return; }
     live_views.clear();
     for (entity, view, ui_target) in &views {
         let (Some(phase), Ok((target, space))) = (phases.get(&view.retained_view_entity), targets.get(ui_target.0)) else { continue; };
@@ -328,7 +364,7 @@ pub(crate) fn prepare_filters(
         let phase_entities = || phase.items.values().map(|item| item.main_entity().entity());
 
         if let Some(previous) = prepared.0.get(&entity)
-            && !filters.is_changed()
+            && !filters.is_changed() && !blurs.is_changed()
             && (previous.size, previous.viewport, previous.format, previous.space) == (size, viewport, format, space)
             && phase_entities().eq(previous.entities.iter().copied())
             && effect_draws(phase, &previous.effect_members).eq(previous.effect_draws.iter().copied())
@@ -340,14 +376,15 @@ pub(crate) fn prepare_filters(
         let mut old = prepared.0.remove(&entity);
         let entities = phase_entities().collect::<Vec<_>>();
 
-        let steps = if let Some(old) = &mut old && !filters.is_changed() && old.entities == entities {
+        let is_backdrop = |index| phase.items.get_index(index).is_some_and(|(_, item)| item.entity() == Entity::PLACEHOLDER && item.pipeline == CachedRenderPipelineId::INVALID);
+        let steps = if let Some(old) = &mut old && !filters.is_changed() && !blurs.is_changed() && old.entities == entities {
             core::mem::take(&mut old.steps)
         } else {
 
-            plan(&entities, &filters, None)
+            plan(&entities, &filters, None, &is_backdrop)
         };
         let levels = depth(&steps);
-        if levels == 0 { continue; }
+        if levels == 0 && !steps.iter().any(|step| matches!(step, Step::BackdropBlur(_))) { continue; }
         live_views.insert(entity);
         let effect_members: HashSet<_> = filters.groups.iter().flat_map(|group| group.members.iter().copied()).collect();
         let effect_draws = effect_draws(phase, &effect_members).collect();
@@ -378,6 +415,7 @@ pub(crate) fn prepare_filters(
         let css_pipeline = get_pipeline(CSS_FORMAT, false);
         let target_pipeline = get_pipeline(format, false);
         let mut tasks = Tasks::default();
+        tasks.prepare_backdrops(&steps, &blurs, size, viewport, &device);
         for step in &steps {
             if let Step::Filter { group, children } = step {
                 tasks.prepare_group(*group, children, &filters, size, viewport, space, &image_size, &|index| {
@@ -399,6 +437,7 @@ pub(crate) fn prepare_filters(
                 previous_mask_paints.extend(old.cached_mask_paints.into_values().map(|paint| (paint.key.root, paint)));
             }
             previous_textures.extend(old.layers.into_iter().flat_map(|layer| [Some(layer.source), layer.other].into_iter().flatten()));
+            previous_textures.extend(old.backdrop_scratch);
             previous_textures.extend(old.masks.into_iter().flatten());
             previous_textures.extend(old.outputs);
         }
@@ -418,10 +457,11 @@ pub(crate) fn prepare_filters(
             CachedTexture { texture, default_view }
         };
         let layers = (0..levels).map(|level| Layer {
-            source: allocate(format, size), other: (level + 1 < levels).then(|| allocate(format, size)),
+            source: allocate(format, size), other: (level + 1 < levels || !tasks.backdrops.is_empty()).then(|| allocate(format, size)),
         }).collect();
         // A child is composited before its parent's filter starts. Masks and CSS
         // results can therefore be reused even across different nesting levels.
+        let backdrop_scratch = (tasks.backdrop_size != UVec2::ZERO).then(|| allocate(format, tasks.backdrop_size));
         let masks = (tasks.mask_size != UVec2::ZERO).then(|| core::array::from_fn(|_| allocate(CSS_FORMAT, tasks.mask_size)));
         let outputs = (0..tasks.chain_length.saturating_sub(1).min(2)).map(|_| allocate(CSS_FORMAT, size)).collect();
         let mask_pipeline = (!tasks.image_masks.is_empty()).then(|| get_pipeline(format, true));
@@ -460,13 +500,14 @@ pub(crate) fn prepare_filters(
         let prepared_groups: HashMap<_, _> = tasks.groups.keys().map(|&group| (group_roots[group], group)).collect();
         effect_bindings.0.retain(|id, _| match *id {
             EffectId::Backdrop => true,
+            EffectId::Blur(root, _) => tasks.backdrops.contains_key(&root),
             EffectId::Mask(root) => prepared_groups.get(&root).is_some_and(|group| tasks.image_masks.contains_key(group)),
             EffectId::Filter(root, operation, pass) => prepared_groups.get(&root).and_then(|group| tasks.groups[group].get(operation))
                 .is_some_and(|passes| pass < passes.len()),
         });
         prepared.0.insert(entity, PreparedView {
             size, viewport, format, space, entities, effect_members, group_roots, effect_draws, image_sizes,
-            bindings: std::sync::Mutex::new(effect_bindings), cached_mask_paints, steps, tasks, clips, layers, masks, outputs,
+            bindings: std::sync::Mutex::new(effect_bindings), cached_mask_paints, steps, tasks, clips, layers, backdrop_scratch, masks, outputs,
             css_pipeline, target_pipeline, mask_pipeline,
         });
     }
@@ -504,6 +545,7 @@ impl<'a> Surface<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum EffectId {
     Backdrop,
+    Blur(Entity, bool),
     Filter(Entity, usize, usize),
     Mask(Entity),
 }
@@ -618,6 +660,17 @@ impl Renderer<'_> {
                     if let Err(error) = self.phase.render_range(&mut pass, self.world, self.view, range.clone()) {
                         tracing::error!("Error rendering filtered UI content: {error:?}");
                     }
+                }
+                Step::BackdropBlur(entity) => {
+                    let (Some(blur), Some(scratch), Some(pipeline)) = (
+                        self.prepared.tasks.backdrops.get(entity), &self.prepared.backdrop_scratch, self.target_pipeline,
+                    ) else { continue; };
+                    let scratch = &scratch.default_view;
+                    let (source, destination) = target.composite_views();
+                    self.effect(ctx, [source; 3], scratch, blur.passes.scratch_size, blur.passes.horizontal,
+                        pipeline, None, None, EffectId::Blur(*entity, false), bindings);
+                    self.effect(ctx, [scratch, scratch, source], destination, self.prepared.size, blur.passes.composite,
+                        pipeline, None, Some(&blur.clip), EffectId::Blur(*entity, true), bindings);
                 }
                 Step::Filter { group, children } => {
                     let Some(tasks) = self.prepared.tasks.groups.get(group) else { continue };
@@ -780,7 +833,7 @@ mod tests {
         let mut outer = group(1, &[1, 2]);
         outer.operations = vec![UiFilterOperation::default(), UiFilterOperation::default()];
         let filters = ExtractedUiFilters { groups: vec![outer, group(2, &[2])] };
-        let steps = plan(&[entity(1), entity(2)], &filters, None);
+        let steps = plan(&[entity(1), entity(2)], &filters, None, &|_| false);
         let [Step::Filter { group, children }] = steps.as_slice() else { panic!("missing outer group") };
         for (space, expected_source, expected_nested_backdrop) in [
             (Some(CompositingSpace::Srgb), 1, 1),
@@ -809,7 +862,7 @@ mod tests {
         let mut inner = group(2, &[2, 3]);
         inner.operations = vec![UiFilterOperation::Opacity(0.25)];
         let filters = ExtractedUiFilters { groups: vec![outer, inner] };
-        let steps = plan(&[entity(1), entity(2), entity(3)], &filters, None);
+        let steps = plan(&[entity(1), entity(2), entity(3)], &filters, None, &|_| false);
         let [Step::Filter { group, children }] = steps.as_slice() else { panic!("missing outer group") };
         assert_eq!(children, &vec![Step::Draw(0..1), Step::Filter { group: 1, children: vec![Step::Draw(1..3)] }]);
         let mut tasks = Tasks::default();
@@ -862,7 +915,7 @@ mod tests {
         }];
         let filters = ExtractedUiFilters { groups: vec![parent] };
         // Only the child paints. Its parent's layout and the viewport are larger.
-        let steps = plan(&[entity(2)], &filters, None);
+        let steps = plan(&[entity(2)], &filters, None, &|_| false);
         let [Step::Filter { group, children }] = steps.as_slice() else { panic!("missing filtered child") };
         let size = UVec2::splat(500);
         let viewport = Rect::new(13., 11., 413., 411.);
@@ -902,7 +955,7 @@ mod tests {
     fn nested_groups_capture_each_item_once_and_preserve_unfiltered_order() {
         let filters = ExtractedUiFilters { groups: vec![group(2, &[2, 3, 4]), group(3, &[3, 4])] };
         let items = [1, 2, 3, 4, 5].map(entity);
-        let steps = plan(&items, &filters, None);
+        let steps = plan(&items, &filters, None, &|_| false);
         assert_eq!(steps, vec![Step::Draw(0..1), Step::Filter { group: 0, children: vec![
             Step::Draw(1..2), Step::Filter { group: 1, children: vec![Step::Draw(2..4)] }]
         }, Step::Draw(4..5)]);
@@ -911,11 +964,25 @@ mod tests {
     #[test]
     fn noncontiguous_members_do_not_capture_unrelated_items() {
         let filters = ExtractedUiFilters { groups: vec![group(1, &[1, 3])] };
-        assert_eq!(plan(&[1, 2, 3].map(entity), &filters, None), vec![
+        assert_eq!(plan(&[1, 2, 3].map(entity), &filters, None, &|_| false), vec![
             Step::Filter { group: 0, children: vec![Step::Draw(0..1), Step::Draw(2..3)] }, Step::Draw(1..2)]);
     }
     #[test]
+    fn backdrop_markers_split_draws_at_the_node_slot_even_without_node_paint() {
+        let items = [1, 2, 3, 3, 4].map(entity);
+        let is_backdrop = |index| matches!(index, 1 | 2);
+        assert_eq!(plan(&items, &ExtractedUiFilters::default(), None, &is_backdrop), vec![
+            Step::Draw(0..1), Step::BackdropBlur(entity(2)), Step::BackdropBlur(entity(3)), Step::Draw(3..5),
+        ]);
+        let filters = ExtractedUiFilters { groups: vec![group(1, &[1, 2, 3])] };
+        assert_eq!(plan(&items, &filters, None, &is_backdrop), vec![
+            Step::Filter { group: 0, children: vec![Step::Draw(0..1), Step::BackdropBlur(entity(2)),
+                Step::BackdropBlur(entity(3)), Step::Draw(3..4)] }, Step::Draw(4..5),
+        ]);
+    }
+
+    #[test]
     fn no_filter_is_a_single_unchanged_phase_range() {
-        assert_eq!(plan(&[entity(1), entity(2)], &ExtractedUiFilters::default(), None), vec![Step::Draw(0..2)]);
+        assert_eq!(plan(&[entity(1), entity(2)], &ExtractedUiFilters::default(), None, &|_| false), vec![Step::Draw(0..2)]);
     }
 }

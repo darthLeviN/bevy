@@ -122,6 +122,7 @@ pub mod prelude {
 /// Note that nodes "stack" on each other, so a negative offset on the node above could clip _into_
 /// a positive offset on a node below.
 pub mod stack_z_offsets {
+    pub(crate) const BACKDROP_BLUR: f32 = -0.25;
     pub const BOX_SHADOW: f32 = -0.1;
     pub const BACKGROUND_COLOR: f32 = 0.0;
     pub const GRADIENT: f32 = 0.01;
@@ -138,6 +139,7 @@ pub mod stack_z_offsets {
     pub const TEXT_STRIKETHROUGH: f32 = 0.07;
     pub const TEXT_CURSOR: f32 = 0.08;
     pub const INLINE_IMAGE: f32 = 0.09;
+    const _: () = assert!(INLINE_IMAGE < 1.0 + BACKDROP_BLUR && BACKDROP_BLUR < BOX_SHADOW);
 }
 
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
@@ -253,6 +255,7 @@ impl Plugin for UiRenderPlugin {
             .init_gpu_resource::<ui_filter_render::PreparedFilters>()
             .init_resource::<ExtractedUiNodes>()
             .init_resource::<ExtractedUiFilters>()
+            .init_resource::<ui_filter::ExtractedBackdropBlurs>()
             .init_resource::<ui_filter::ExtractedMaterialBounds>()
             .allow_ambiguous_resource::<ExtractedUiNodes>()
             .init_resource::<DrawFunctions<TransparentUi>>()
@@ -289,6 +292,7 @@ impl Plugin for UiRenderPlugin {
                     extract_uinode_changes.in_set(RenderUiSystems::ExtractChanges),
                     ui_filter::clear_material_bounds.in_set(RenderUiSystems::ExtractChanges),
                     ui_filter::extract_ui_filters.in_set(RenderUiSystems::ExtractUiFilters),
+                    ui_filter::extract_backdrop_blurs.in_set(RenderUiSystems::ExtractUiFilters),
                     extract_ui_camera_view
                         .after(extract_cameras)
                         .in_set(RenderUiSystems::ExtractCameraViews),
@@ -310,6 +314,7 @@ impl Plugin for UiRenderPlugin {
                 Render,
                 (
                     queue_uinodes.in_set(RenderSystems::Queue),
+                    ui_filter::queue_backdrop_blurs.in_set(RenderSystems::Queue),
                     sort_phase_system::<TransparentUi>.in_set(RenderSystems::PhaseSort),
                     prepare_uinodes.in_set(RenderSystems::PrepareBindGroups),
                     ui_filter_render::prepare_filters.in_set(RenderSystems::PrepareBindGroups),
