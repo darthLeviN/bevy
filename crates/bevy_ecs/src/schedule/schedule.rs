@@ -581,6 +581,17 @@ impl Schedule {
             )
         });
 
+        if let Some(mut timings) = world.get_resource_mut::<SystemExecutionTimings>() {
+            let metadata = self.executable.timing_metadata.get_or_insert_with(|| super::timings::TimingMetadata::new(
+                format!("{:?}", self.label).into(),
+                self.executable.systems.iter().map(|entry| entry.system.name().to_string().into()).collect(),
+            ));
+            self.executable.timing_slots = Some(timings.register_capture(metadata));
+        } else {
+            self.executable.timing_slots = None;
+            if let Some(metadata) = &mut self.executable.timing_metadata { metadata.clear_stream(); }
+        }
+
         let error_handler = world.fallback_error_handler();
 
         #[cfg(not(feature = "bevy_debug_stepping"))]
@@ -601,6 +612,8 @@ impl Schedule {
                 error_handler,
             );
         }
+
+        self.executable.timing_slots = None;
     }
 
     /// Initializes any newly-added systems and conditions, rebuilds the executable schedule,
@@ -1613,6 +1626,8 @@ impl ScheduleGraph {
             system_conditions: Vec::with_capacity(sys_count),
             set_conditions: Vec::with_capacity(set_with_conditions_count),
             system_ids: dg_system_ids,
+            timing_slots: None,
+            timing_metadata: None,
             set_ids: hg_set_ids,
             system_dependencies,
             system_dependents,

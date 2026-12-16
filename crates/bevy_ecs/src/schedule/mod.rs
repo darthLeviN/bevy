@@ -10,10 +10,12 @@ mod pass;
 mod schedule;
 mod set;
 mod stepping;
+mod timings;
 
 pub use self::graph::GraphInfo;
 pub use self::{condition::*, config::*, error::*, executor::*, node::*, schedule::*, set::*};
 pub use pass::{FlattenedDependencies, ScheduleBuildPass};
+pub use timings::{SystemExecutionSample, SystemExecutionTimings};
 
 /// An implementation of a graph data structure.
 pub mod graph;

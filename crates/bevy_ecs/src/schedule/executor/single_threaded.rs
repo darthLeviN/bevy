@@ -134,10 +134,11 @@ impl SystemExecutor for SingleThreadedExecutor {
                 continue;
             }
 
+            let timing = schedule.timing_slots.and_then(|()| schedule.timing_metadata.as_ref().map(|metadata| metadata.capture()));
             let f = |system: &mut _| {
-                if let Err(RunSystemError::Failed(err)) =
-                    __rust_begin_short_backtrace::run_without_applying_deferred(system, world)
-                {
+                let mut run = || __rust_begin_short_backtrace::run_without_applying_deferred(system, world);
+                let result = if let Some(timing) = timing { timing.measure(system_index, run) } else { run() };
+                if let Err(RunSystemError::Failed(err)) = result {
                     error_handler(
                         err,
                         ErrorContext::System {
@@ -193,8 +194,15 @@ impl SingleThreadedExecutor {
         world: &mut World,
         error_handler: ErrorHandler,
     ) {
+        let has_deferred = schedule.timing_slots.is_some()
+            && self.unapplied_systems.ones().any(|index| schedule.systems[index].system.has_deferred());
+        let metadata = if has_deferred {
+                    schedule.timing_slots.and_then(|()| schedule.timing_metadata.as_ref().map(|metadata| metadata.capture()))
+                } else { None };
+        let systems = &mut schedule.systems;
+        super::super::timings::measure_deferred(world, metadata, |world| {
         for system_index in self.unapplied_systems.ones() {
-            let system = &mut schedule.systems[system_index].system;
+            let system = &mut systems[system_index].system;
             #[cfg(not(feature = "std"))]
             {
                 system.apply_deferred(world);
@@ -213,6 +221,7 @@ impl SingleThreadedExecutor {
         }
 
         self.unapplied_systems.clear();
+        });
     }
 }
 

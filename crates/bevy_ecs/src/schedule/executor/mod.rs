@@ -75,6 +75,8 @@ pub fn default_executor() -> Box<dyn SystemExecutor> {
 pub struct SystemSchedule {
     /// List of system node ids.
     pub(super) system_ids: Vec<SystemKey>,
+    pub(super) timing_slots: Option<()>,
+    pub(super) timing_metadata: Option<super::timings::TimingMetadata>,
     /// Indexed by system node id.
     pub(super) systems: Vec<SystemWithAccess>,
     /// Indexed by system node id.
@@ -115,6 +117,8 @@ impl SystemSchedule {
             system_conditions: Vec::new(),
             set_conditions: Vec::new(),
             system_ids: Vec::new(),
+            timing_slots: None,
+            timing_metadata: None,
             set_ids: Vec::new(),
             system_dependencies: Vec::new(),
             system_dependents: Vec::new(),

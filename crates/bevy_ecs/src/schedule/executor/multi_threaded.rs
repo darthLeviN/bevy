@@ -30,6 +30,8 @@ struct Environment<'env, 'sys> {
     systems: &'sys [SyncUnsafeCell<SystemWithAccess>],
     conditions: SyncUnsafeCell<Conditions<'sys>>,
     world_cell: UnsafeWorldCell<'env>,
+    timing_slots: Option<super::super::timings::TimingCapture<'sys>>,
+    timing_metadata: Option<super::super::timings::TimingCapture<'sys>>,
 }
 
 struct Conditions<'a> {
@@ -45,6 +47,7 @@ impl<'env, 'sys> Environment<'env, 'sys> {
         schedule: &'sys mut SystemSchedule,
         world: &'env mut World,
     ) -> Self {
+        let timing = schedule.timing_slots.and_then(|()| schedule.timing_metadata.as_ref().map(|metadata| metadata.capture()));
         Environment {
             executor,
             systems: SyncUnsafeCell::from_mut(schedule.systems.as_mut_slice()).as_slice_of_cells(),
@@ -55,6 +58,8 @@ impl<'env, 'sys> Environment<'env, 'sys> {
                 systems_in_sets_with_conditions: &schedule.systems_in_sets_with_conditions,
             }),
             world_cell: world.as_unsafe_world_cell(),
+            timing_slots: timing,
+            timing_metadata: timing,
         }
     }
 }
@@ -298,12 +303,13 @@ impl SystemExecutor for MultiThreadedExecutor {
 
         // End the borrows of self and world in environment by copying out the reference to systems.
         let systems = environment.systems;
+        let timing_metadata = environment.timing_metadata;
 
         let state = self.state.get_mut().unwrap();
         if self.apply_final_deferred {
             // Do one final apply buffers after all systems have completed
             // Commands should be applied while on the scope's thread, not the executor's thread
-            let res = apply_deferred(&state.unapplied_systems, systems, world, error_handler);
+            let res = apply_deferred(&state.unapplied_systems, systems, world, error_handler, timing_metadata);
             if let Err(payload) = res {
                 let panic_payload = self.panic_payload.get_mut().unwrap();
                 *panic_payload = Some(payload);
@@ -678,11 +684,13 @@ impl ExecutorState {
                     // - The caller ensures that we have permission to
                     // access the world data used by the system.
                     // - `is_exclusive` returned false
-                    unsafe {
-                        __rust_begin_short_backtrace::run_unsafe(
-                            system,
-                            context.environment.world_cell,
-                        )
+                    let mut run = || unsafe {
+                        __rust_begin_short_backtrace::run_unsafe(system, context.environment.world_cell)
+                    };
+                    if let Some(slots) = context.environment.timing_slots {
+                        slots.measure(system_index, run)
+                    } else {
+                        run()
                     }
                 },
                 // SAFETY: this system is not running, no other reference exists
@@ -722,6 +730,7 @@ impl ExecutorState {
                     context.environment.systems,
                     world,
                     context.error_handler,
+                    context.environment.timing_metadata,
                 );
                 context.system_completed(system_index, res);
             };
@@ -733,7 +742,14 @@ impl ExecutorState {
                 // that no other systems currently have access to the world.
                 let world = unsafe { context.environment.world_cell.world_mut() };
                 let res = handle_errors(
-                    |system| __rust_begin_short_backtrace::run(system, world),
+                    |system| {
+                        let mut run = || __rust_begin_short_backtrace::run(system, world);
+                        if let Some(slots) = context.environment.timing_slots {
+                            slots.measure(system_index, run)
+                        } else {
+                            run()
+                        }
+                    },
                     // SAFETY: this system is not running, no other reference exists
                     unsafe { &mut (*system.get()).system },
                     context.error_handler,
@@ -797,7 +813,10 @@ fn apply_deferred(
     systems: &[SyncUnsafeCell<SystemWithAccess>],
     world: &mut World,
     error_handler: ErrorHandler,
+    timing_metadata: Option<super::super::timings::TimingCapture<'_>>,
 ) -> Result<(), Box<dyn Any + Send>> {
+    let timing_metadata = if unapplied_systems.is_clear() { None } else { timing_metadata };
+    super::super::timings::measure_deferred(world, timing_metadata, |world| {
     for system_index in unapplied_systems.ones() {
         // SAFETY: none of these systems are running, no other references exist
         let system = &mut unsafe { &mut *systems[system_index].get() }.system;
@@ -812,6 +831,7 @@ fn apply_deferred(
         )?;
     }
     Ok(())
+    })
 }
 
 /// # Safety
