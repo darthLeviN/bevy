@@ -366,7 +366,8 @@ impl Measure for ImageMeasure {
     }
 }
 
-type UpdateImageFilter = (With<Node>, Without<crate::prelude::Text>);
+// Text owns the intrinsic measure even when an image is used as its background.
+type UpdateImageFilter = (With<Node>, Without<crate::prelude::Text>, Without<bevy_text::EditableText>);
 
 /// Updates content size of the node based on the image provided
 pub fn update_image_content_size_system(
