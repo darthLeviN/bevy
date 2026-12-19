@@ -1,5 +1,15 @@
 # Bevy Render UI
 
+## Fork: simple UI quads
+
+`queue_uinodes` shares the lightweight glyph pipeline with pixel-aligned,
+untransformed rectangular images and fills without borders or rounded corners.
+Clipping still interpolates UVs. Solid fills skip the texture lookup; textured
+quads use explicit UV gradients so mixed batches retain mip selection. Fractional
+edges, transformed shapes, triangles and borders keep the shape pipeline. Border
+interiors skip both coverage integrals when the maximum antialiasing footprint
+fits entirely inside the inner and outer boxes.
+
 ## Fork: backdrop blur
 
 Attach `bevy_ui::UiBackdropBlur(sigma)` to the node whose background should
@@ -55,8 +65,18 @@ membership boundary. The blur grid is anchored to queued paint geometry (includi
 glyphs and box shadows), not transparent layout boxes. A custom draw with unknown
 bounds conservatively uses the viewport. Framebuffer-sized subtree captures are
 reused by nesting depth; reduced masks and intermediate filter-chain results
-are shared across siblings. The unfiltered path is used while the filter pipeline
-is unavailable.
+are shared across siblings. Intermediate draws scissor to the expanded paint
+bounds but clear their scratch outside the draw. Bounded final draws snapshot
+only the affected backdrop into the alternate attachment, then composite in
+place without replacing pixels outside the clip. The unfiltered path is used
+while the filter pipeline is unavailable.
+
+`ui_filter::CacheUiFilterImage` opts an asset-backed `ImageNode` into reusing
+intermediate results. A single-image, multi-operation chain can reuse its final
+foreground and mask while the prepared view is unchanged and no other group
+writes that scratch. The backdrop and final blend are always live. Update the
+image through `Assets<Image>` so extraction invalidates the draw; do not opt in
+render targets or textures updated directly on the GPU.
 
 Final composition clips filtered and masked pixels to the same inherited
 rectangular and polygon geometry as ordinary UI paint, including rotated clips.

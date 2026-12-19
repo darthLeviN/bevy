@@ -146,8 +146,12 @@ fn over(fg: vec4<u32>, bg: vec4<u32>) -> vec4<u32> {
 
 fn mask_texel(pixel: vec2<i32>, size: vec2<i32>) -> f32 {
     let wrapped = (pixel + size) % size;
-    let repeats = vec2((params.mask_repeat & 1u) != 0u, (params.mask_repeat & 2u) != 0u);
-    let address = select(clamp(pixel, vec2(0), size - 1), wrapped, repeats);
+    let clamped = clamp(pixel, vec2(0), size - 1);
+    // GLSL ES 3.00 has no integer-vector mix, which Naga emits for a vector select.
+    let address = vec2(
+        select(clamped.x, wrapped.x, (params.mask_repeat & 1u) != 0u),
+        select(clamped.y, wrapped.y, (params.mask_repeat & 2u) != 0u),
+    );
     return textureLoad(secondary_texture, address, 0).a;
 }
 
@@ -175,11 +179,11 @@ fn color_tap(pixel: vec2<i32>, lo: vec2<i32>, hi: vec2<i32>) -> vec4<f32> {
     return textureLoad(source_texture, clamp(pixel, lo, hi), 0);
 }
 
-fn blur_color(pixel: vec2<i32>, lo: vec2<i32>, hi: vec2<i32>) -> vec4<f32> {
+fn blur_color(center: vec4<f32>, pixel: vec2<i32>, lo: vec2<i32>, hi: vec2<i32>) -> vec4<f32> {
     var weight = params.coefficients.x;
     var ratio = params.coefficients.y;
     let ratio_step = ratio * ratio;
-    var result = color_tap(pixel, lo, hi) * weight;
+    var result = center * weight;
     for (var i = 1u; i <= params.support; i++) {
         weight *= ratio;
         if weight == 0.0 { break; }
@@ -206,6 +210,22 @@ fn rounded_backdrop_coverage(p: vec2<f32>) -> f32 {
     return clamp(0.5 + (1.0 - dot(scaled, scaled)) / (2.0 * width), 0.0, 1.0);
 }
 
+struct BackdropCapture {
+    @location(0) horizontal: vec4<f32>,
+    @location(1) original: vec4<f32>,
+};
+
+// Keep the unfiltered center tap for rounded-edge coverage. Both outputs are
+// cropped to the blur task, so the vertical pass can update the view in place.
+@fragment
+fn capture_backdrop(@builtin(position) frag: vec4<f32>) -> BackdropCapture {
+    let pixel = vec2<i32>(frag.xy) + vec2<i32>(params.origin);
+    let lo = vec2<i32>(params.output_clip.xy);
+    let hi = vec2<i32>(params.output_clip.zw) - 1;
+    let center = color_tap(pixel, lo, hi);
+    return BackdropCapture(blur_color(center, pixel, lo, hi), center);
+}
+
 @fragment
 fn fragment(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let p = frag.xy;
@@ -216,16 +236,13 @@ fn fragment(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4(blur(p));
     }
     let pixel = vec2<i32>(p);
-    if params.mode == 8u {
-        return blur_color(pixel + vec2<i32>(params.origin), vec2<i32>(params.output_clip.xy),
-            vec2<i32>(params.output_clip.zw) - 1);
-    }
     if params.mode == 9u {
-        let backdrop = textureLoad(backdrop_texture, pixel, 0);
+        let local_pixel = pixel - vec2<i32>(params.origin);
         let coverage = rounded_backdrop_coverage(p);
-        if coverage <= 0.0 { return backdrop; }
-        let blurred = blur_color(pixel - vec2<i32>(params.origin), vec2(0), vec2<i32>(params.sample_size) - 1);
-        return mix(backdrop, blurred, coverage);
+        let center = textureLoad(source_texture, local_pixel, 0);
+        let blurred = blur_color(center, local_pixel, vec2(0), vec2<i32>(params.sample_size) - 1);
+        if coverage >= 1.0 { return blurred; }
+        return mix(textureLoad(backdrop_texture, local_pixel, 0), blurred, coverage);
     }
     if params.mode == 7u {
         return textureLoad(backdrop_texture, pixel, 0);

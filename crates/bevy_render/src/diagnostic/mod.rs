@@ -836,7 +836,8 @@ mod cpu_timing_tests {
         let id = timings.register_name(Arc::from("numeric pass"));
         let start = bevy_platform::time::Instant::now();
         let end = start + core::time::Duration::from_nanos(1);
-        timings.append_numeric_intervals([RenderCpuInterval::from_instants(id, start, end)]);
+        let expected = RenderCpuInterval::from_instants(id, start, end);
+        timings.append_numeric_intervals([expected]);
         timings.append_static_interval("submit/readback", start, end);
         timings.note_path_format(false);
         timings.note_path_format(true);
@@ -846,7 +847,8 @@ mod cpu_timing_tests {
         finish_cpu_render_frame(&mut world);
         let mut batches = alloc::collections::VecDeque::new();
         timings.drain_numeric_frame_batches_into(&mut batches);
-        assert_eq!((batches[0][0].name_id, batches[0][0].start, batches[0][0].end), (id, start, end));
+        let actual = batches[0][0];
+        assert_eq!((actual.name_id, actual.start_ns, actual.end_ns), (id, expected.start_ns, expected.end_ns));
         assert_eq!(timings.numeric_name(batches[0][1].name_id).unwrap().as_ref(), "submit/readback");
         timings.set_enabled(false);
         timings.append_numeric_intervals([RenderCpuInterval::from_instants(id, start, end)]);
@@ -858,8 +860,10 @@ mod cpu_timing_tests {
     fn system_metadata_formats_only_on_first_registration() {
         let mut state = RenderCpuTimingsState::default();
         let id = bevy_ecs::schedule::SystemExecutionTimings::allocate_metadata_id();
-        assert_eq!(state.system_id(id, "Render", "prepare"), Some(id));
-        assert_eq!(state.system_id(id, "Render", "prepare"), Some(id));
+        let schedule = Arc::from("Render");
+        let name = Arc::from("prepare");
+        assert_eq!(state.system_id(id, &schedule, &name), Some(id));
+        assert_eq!(state.system_id(id, &schedule, &name), Some(id));
         assert_eq!(state.names.get(&id).unwrap().as_ref(), "system/Render/prepare");
         assert_eq!(state.counters.metadata_registrations, 1);
         assert_eq!(state.counters.string_formats, 1);

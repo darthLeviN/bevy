@@ -7,14 +7,7 @@ import bevy_render::maths::{orthonormalize, PI};
 
 /// Do the lookup, using HW 2x2 PCF and comparison
 fn sample_shadow_map_hardware(light_local: vec2<f32>, depth: f32, array_index: i32) -> f32 {
-    @if(NO_ARRAY_TEXTURES_SUPPORT)
-    return textureSampleCompare(
-        view_bindings::directional_shadow_textures,
-        view_bindings::directional_shadow_textures_comparison_sampler,
-        light_local,
-        depth,
-    );
-    @else
+
     return textureSampleCompareLevel(
         view_bindings::directional_shadow_textures,
         view_bindings::directional_shadow_textures_comparison_sampler,
@@ -39,14 +32,7 @@ fn search_for_blockers_in_shadow_map_hardware(
 
     @if(PCSS_SAMPLERS_AVAILABLE) {
 
-    @if(NO_ARRAY_TEXTURES_SUPPORT)
-    let sampled_depth = textureSampleLevel(
-        view_bindings::directional_shadow_textures,
-        view_bindings::directional_shadow_textures_linear_sampler,
-        light_local,
-        0u,
-    );
-    @else   // NO_ARRAY_TEXTURES_SUPPORT
+
     let sampled_depth = textureSampleLevel(
         view_bindings::directional_shadow_textures,
         view_bindings::directional_shadow_textures_linear_sampler,

@@ -81,6 +81,7 @@ pub(super) struct Params {
 
 pub(super) struct BackdropPasses {
     pub scratch_size: UVec2,
+    pub scissor: [u32; 4],
     pub horizontal: Params,
     pub composite: Params,
 }
@@ -89,8 +90,10 @@ pub(super) fn backdrop_passes(blur: &BackdropBlur, area: Rect, view_origin: Vec2
     let support = gaussian_support(blur.sigma);
     // Vertical taps require a halo of horizontal results above/below the
     // destination. Horizontal taps read directly from the unclipped backdrop.
-    let lo = (bounds.min.floor() - Vec2::Y * support as f32).max(area.min);
-    let hi = (bounds.max.ceil() + Vec2::Y * support as f32).min(area.max);
+    let min = bounds.min.floor().max(area.min);
+    let max = bounds.max.ceil().min(area.max);
+    let lo = (min - Vec2::Y * support as f32).max(area.min);
+    let hi = (max + Vec2::Y * support as f32).min(area.max);
     let scratch_size = (hi - lo).as_uvec2();
     let coefficients = gaussian_coefficients(blur.sigma, support);
     let inverse = blur.inverse;
@@ -98,8 +101,9 @@ pub(super) fn backdrop_passes(blur: &BackdropBlur, area: Rect, view_origin: Vec2
     let [rx, ry] = blur.radius.into();
     BackdropPasses {
         scratch_size,
+        scissor: [min.x as u32, min.y as u32, (max.x - min.x) as u32, (max.y - min.y) as u32],
         horizontal: Params {
-            mode: 8, origin: lo, direction: Vec2::X, coefficients, support,
+            origin: lo, direction: Vec2::X, coefficients, support,
             output_clip: Vec4::new(area.min.x, area.min.y, area.max.x, area.max.y),
             ..Default::default()
         },
@@ -125,6 +129,12 @@ impl Params {
         self
     }
 
+    // A scissored intermediate must still clear the entire scratch surface:
+    // later blur taps can read beyond the previous operation's coverage.
+    pub(super) fn is_intermediate(&self) -> bool {
+        matches!(self.mode, 2 | 4)
+    }
+
     pub(super) fn copy_backdrop() -> Self {
         Self { mode: 7, ..Default::default() }
     }
@@ -147,6 +157,7 @@ fn backdrop_tasks_crop_to_ancestor_clip_but_sample_past_node_edges() {
     let bounds = Rect::new(20.25, 12.0, 30.0, 40.5);
     let tasks = backdrop_passes(&blur, area, area.min, bounds);
     assert_eq!(tasks.scratch_size, UVec2::new(10, 37));
+    assert_eq!(tasks.scissor, [20, 12, 10, 29]);
     assert_eq!(tasks.horizontal.origin, Vec2::new(20.0, 10.0));
     assert_eq!(tasks.horizontal.output_clip, Vec4::new(8.0, 10.0, 64.0, 64.0));
     assert_eq!(tasks.horizontal.direction, Vec2::X);
@@ -231,6 +242,7 @@ pub(super) struct EffectPass {
     pub secondary: Slot,
     pub target: Slot,
     pub size: UVec2,
+    pub scissor: Option<[u32; 4]>,
     pub params: Params,
 }
 
@@ -249,25 +261,32 @@ pub(super) fn shadow_passes(
     source_is_css: bool,
     target: ShadowTarget,
 ) -> ShadowPasses {
+    let composite = |secondary, bounds: Rect, mut params: Params| {
+        let (target, bounds) = match target {
+            ShadowTarget::Intermediate => (Slot::Output, bounds),
+            ShadowTarget::Backdrop { clip, space } => {
+                params.mode += 1;
+                params.output_clip = Vec4::new(clip.min.x, clip.min.y, clip.max.x, clip.max.y);
+                params.backdrop_space = compositing_space_id(space);
+                (Slot::Destination, bounds.intersect(clip))
+            }
+        };
+        let lo = bounds.min.floor().as_uvec2().min(size);
+        let hi = bounds.max.ceil().as_uvec2().min(size).max(lo);
+        let extent = hi - lo;
+        let scissor = (extent != size).then_some([lo.x, lo.y, extent.x, extent.y]);
+        EffectPass { source: Slot::Source, secondary, target, size, scissor, params }
+    };
     let (offset, blur_radius, color) = match operation {
         UiFilterOperation::DropShadow { offset, blur_radius, color } => (offset, blur_radius, color),
         UiFilterOperation::Opacity(opacity) => {
-            let mut params = Params {
+            let params = Params {
                 mode: 4,
                 color: Vec4::splat(if opacity.is_nan() { 1.0 } else { opacity.clamp(0.0, 1.0) }),
                 source_space: u32::from(source_is_css),
                 ..Default::default()
             };
-            let target = match target {
-                ShadowTarget::Intermediate => Slot::Output,
-                ShadowTarget::Backdrop { clip, space } => {
-                    params.mode = 5;
-                    params.output_clip = Vec4::new(clip.min.x, clip.min.y, clip.max.x, clip.max.y);
-                    params.backdrop_space = compositing_space_id(space);
-                    Slot::Destination
-                }
-            };
-            return smallvec::smallvec![EffectPass { source: Slot::Source, secondary: Slot::Source, target, size, params }];
+            return smallvec::smallvec![composite(Slot::Source, bounds, params)];
         }
     };
     let sigma = css_drop_shadow_sigma(blur_radius, scale_factor);
@@ -289,7 +308,7 @@ pub(super) fn shadow_passes(
         let next = work / 2;
         let write = read.next_mask();
         passes.push(EffectPass {
-            source: read, secondary: read, target: write, size: next,
+            source: read, secondary: read, target: write, size: next, scissor: None,
             params: Params { mode: 0, origin: sample_origin, scale: work.as_vec2() / next.as_vec2(),
                 sample_size, ..Default::default() },
         });
@@ -305,7 +324,7 @@ pub(super) fn shadow_passes(
         for direction in [Vec2::Y, Vec2::X] {
             let write = read.next_mask();
             passes.push(EffectPass {
-                source: read, secondary: read, target: write, size: work,
+                source: read, secondary: read, target: write, size: work, scissor: None,
                 params: Params { mode: 1, origin: sample_origin, sample_size, direction,
                     support, coefficients, ..Default::default() },
             });
@@ -320,21 +339,12 @@ pub(super) fn shadow_passes(
     } else {
         (origin, work.as_vec2() / extent.as_vec2(), sample_size)
     };
-    let mut params = Params {
+    let params = Params {
         mode: 2, origin, scale, offset, sample_size, source_space: u32::from(source_is_css),
         shadow_clip: Vec4::new(shadow.min.x, shadow.min.y, shadow.max.x, shadow.max.y),
         color: Vec4::new(color.red, color.green, color.blue, color.alpha),
         ..Default::default()
     };
-    let target = match target {
-        ShadowTarget::Intermediate => Slot::Output,
-        ShadowTarget::Backdrop { clip, space } => {
-            params.mode = 3;
-            params.output_clip = Vec4::new(clip.min.x, clip.min.y, clip.max.x, clip.max.y);
-            params.backdrop_space = compositing_space_id(space);
-            Slot::Destination
-        }
-    };
-    passes.push(EffectPass { source: Slot::Source, secondary: read, target, size, params });
+    passes.push(composite(read, bounds.union(shadow), params));
     passes
 }

@@ -22,7 +22,7 @@ pub enum WgpuSettingsPriority {
     WebGPU,
     /// The maximum supported features and limits of the adapter and backend
     Functionality,
-    /// WebGPU default limits plus additional constraints in order to be compatible with WebGL2
+    /// WebGL2-compatible limits, using the adapter's 2D texture size limit for window-sized render targets.
     WebGL2,
 }
 
@@ -71,14 +71,45 @@ pub struct WgpuSettings {
 }
 
 impl WgpuSettings {
+    pub(crate) fn required_limits(&self, adapter_limits: WgpuLimits) -> WgpuLimits {
+        match self.priority {
+            WgpuSettingsPriority::Functionality => adapter_limits,
+            WgpuSettingsPriority::WebGL2 => WgpuLimits {
+                // The WebGL2 baseline is only 2048 pixels, which can be smaller
+                // than a browser viewport's physical size on a HiDPI display.
+                max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
+                ..self.limits.clone()
+            },
+            WgpuSettingsPriority::WebGPU => self.limits.clone(),
+        }
+    }
+
     pub(crate) fn supported_optional_features(&self, supported: WgpuFeatures) -> WgpuFeatures {
         (self.optional_features & supported) & !self.disabled_features.unwrap_or_default()
     }
 }
 
 #[cfg(test)]
-mod timestamp_feature_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn webgl2_requests_adapter_2d_resolution_without_changing_other_limits() {
+        let baseline = WgpuLimits::downlevel_webgl2_defaults();
+        let settings = WgpuSettings {
+            priority: WgpuSettingsPriority::WebGL2,
+            limits: baseline.clone(),
+            ..Default::default()
+        };
+        assert_eq!(baseline.max_texture_dimension_2d, 2048);
+        for max_texture_dimension_2d in [2048, 8192] {
+            let adapter_limits = WgpuLimits { max_texture_dimension_2d, ..WgpuLimits::default() };
+            assert_eq!(
+                settings.required_limits(adapter_limits),
+                WgpuLimits { max_texture_dimension_2d, ..baseline.clone() },
+            );
+        }
+    }
     #[test]
     fn optional_timestamps_never_require_unsupported_features() {
         let mut settings = WgpuSettings {

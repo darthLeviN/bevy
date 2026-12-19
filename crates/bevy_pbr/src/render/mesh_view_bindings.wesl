@@ -17,9 +17,7 @@ enable wgpu_binding_array;
 @group(0) @binding(3) var point_shadow_textures_comparison_sampler: sampler_comparison;
 @if(PCSS_SAMPLERS_AVAILABLE)
 @group(0) @binding(4) var point_shadow_textures_linear_sampler: sampler;
-@if(NO_ARRAY_TEXTURES_SUPPORT)
-@group(0) @binding(5) var directional_shadow_textures: texture_depth_2d;
-@else
+
 @group(0) @binding(5) var directional_shadow_textures: texture_depth_2d_array;
 @group(0) @binding(6) var directional_shadow_textures_comparison_sampler: sampler_comparison;
 @if(PCSS_SAMPLERS_AVAILABLE)

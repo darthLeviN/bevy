@@ -4,7 +4,7 @@ use bevy_asset::AssetId;
 use bevy_camera::visibility::InheritedVisibility;
 use bevy_ecs::{
     entity::{EntityHashMap, EntityHashSet},
-    prelude::{Changed, ChildOf, Entity, Local, Or, Query, RemovedComponents, Res, ResMut, Resource, With},
+    prelude::{Changed, ChildOf, Component, Entity, Local, Or, Query, RemovedComponents, Res, ResMut, Resource, With},
     system::SystemParam,
 };
 use bevy_image::Image;
@@ -146,6 +146,18 @@ impl ExtractedUiMask {
     }
 }
 
+#[cfg(debug_assertions)]
+pub use crate::ui_filter_render::reused_filter_image;
+
+/// Allow retaining intermediate filter results for an asset-backed `ImageNode`.
+/// Only use for images updated through `Assets<Image>`, never a camera target
+/// or an image whose pixels are written directly by the GPU.
+#[derive(Component)]
+pub struct CacheUiFilterImage;
+
+#[derive(Resource, Default)]
+pub(crate) struct CacheableFilterImages(pub EntityHashMap<AssetId<Image>>);
+
 /// Per-frame UI filter groups extracted from the existing UI hierarchy.
 #[derive(Resource, Default)]
 pub struct ExtractedUiFilters {
@@ -269,6 +281,8 @@ pub(crate) fn extract_material_bounds<M: UiMaterial>(
 /// Extracts filter membership from the existing UI hierarchy.
 pub(crate) fn extract_ui_filters(
     mut extracted: ResMut<ExtractedUiFilters>,
+    mut images: ResMut<CacheableFilterImages>,
+    cacheable: Extract<Query<(Entity, &bevy_ui::widget::ImageNode), With<CacheUiFilterImage>>>,
     stack: Extract<Res<UiStack>>,
     parents: Extract<Query<(Entity, &ChildOf)>>,
     changed_parents: Extract<Query<Entity, Changed<ChildOf>>>,
@@ -291,6 +305,12 @@ pub(crate) fn extract_ui_filters(
 
     mut cache: Local<FilterExtractionCache>,
 ) {
+    if cacheable.iter().count() != images.0.len()
+        || cacheable.iter().any(|(entity, image)| images.0.get(&entity) != Some(&image.image.id()))
+    {
+        images.0.clear();
+        images.0.extend(cacheable.iter().map(|(entity, image)| (entity, image.image.id())));
+    }
     let cache = &mut *cache;
     let removals = removed_parents.read().fold(false, |changed, entity| changed | cache.ancestry.contains(&entity));
     let hierarchy_changed = removals || changed_parents.iter().any(|entity| cache.ancestry.contains(&entity));
@@ -363,13 +383,16 @@ pub(crate) struct FilterPaint<'w> {
 }
 
 impl FilterPaint<'_> {
-    /// True when the queued paint has no image dependencies beyond its geometry and color.
-    pub(crate) fn is_untextured_rect(&self, main: MainEntity, render: Entity) -> bool {
+    pub(crate) fn draws_image(&self, main: MainEntity, render: Entity, image: AssetId<Image>) -> bool {
         self.nodes.as_ref().and_then(|nodes| nodes.uinodes.get(&main))
             .and_then(|(_, items)| items.get(&render)).is_some_and(|item| {
-                item.image == AssetId::default()
-                    && matches!(item.item, ExtractedUiItem::Node { node_type: crate::NodeType::Rect, .. })
+                item.image == image && matches!(item.item, ExtractedUiItem::Node { node_type: crate::NodeType::Rect, .. })
             })
+    }
+
+    /// True when the queued paint has no image dependencies beyond its geometry and color.
+    pub(crate) fn is_untextured_rect(&self, main: MainEntity, render: Entity) -> bool {
+        self.draws_image(main, render, AssetId::default())
     }
 
     /// Bounds of one queued draw, in camera-local physical pixels. Unknown draws return `None`.

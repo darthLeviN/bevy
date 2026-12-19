@@ -244,7 +244,12 @@ fn sampled_coverage(point: vec2<f32>, size: vec2<f32>, radius_x: vec4<f32>,
         return border_and_fill_coverage(point, outer, inner, pixel_steps);
     }
     let inverted = enabled(flags, INVERT);
-    return vec2(max(box_hit(point, inner, inverted), box_samples(point, inner, pixel_steps, inverted)));
+    // Fill coverage is the maximum of a binary center hit and the bounded
+    // pixel integral. Only a miss can benefit from integrating the AA fringe.
+    if box_hit(point, inner, inverted) == 1.0 {
+        return vec2(1.0);
+    }
+    return vec2(box_samples(point, inner, pixel_steps, inverted));
 }
 
 fn ui_node_coverages(
@@ -364,8 +369,20 @@ fn box_samples_clipped(point: vec2<f32>, shape: RoundedBoxGeometry, pixel_steps:
     }
 }
 
+fn inside_box_core(point: vec2<f32>, box_shape: RoundedBoxGeometry, extent: vec2<f32>) -> bool {
+    let clearance = box_shape.size * 0.5 - abs(point - box_shape.center) - extent;
+    return all(clearance > vec2(0.0)) &&
+        (all(box_shape.radius_x < vec4(clearance.x)) || all(box_shape.radius_y < vec4(clearance.y)));
+}
+
 fn border_and_fill_coverage(point: vec2<f32>, outer_box: RoundedBoxGeometry,
                             inner_box: RoundedBoxGeometry, pixel_steps: vec4<f32>) -> vec2<f32> {
+    // The border quad spans the entire panel. A pixel wholly inside both
+    // boxes has full fill and zero stroke, even at the maximum AA spread.
+    let extent = 0.675 * (abs(pixel_steps.xy) + abs(pixel_steps.zw));
+    if inside_box_core(point, inner_box, extent) && inside_box_core(point, outer_box, extent) {
+        return vec2(1.0, 0.0);
+    }
     let outer = box_samples(point, outer_box, pixel_steps, false);
     let outside_inner = box_samples(point, inner_box, pixel_steps, true);
     return vec2(outer, max(outer + outside_inner - 1.0, 0.0));
@@ -420,11 +437,7 @@ fn draw_uinode(color: vec4<f32>, point: vec2<f32>, size: vec2<f32>, radius_x: ve
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-    let texture_color = textureSample(sprite_texture, sprite_sampler, in.uv);
-
-    // Only use the color sampled from the texture if the `TEXTURED` flag is enabled.
-    // This allows us to draw both textured and untextured shapes together in the same batch.
-    let color = select(in.color, in.color * texture_color, enabled(in.flags, TEXTURED));
+    let color = sampled_color(in);
 
     if !enabled(in.flags, TRIANGLE) {
         return ui_output(draw_uinode(color, in.point, in.size, in.radius_x, in.radius_y, in.border, in.flags, in.pixel_steps));
@@ -450,14 +463,21 @@ fn ui_output(color: vec4<f32>) -> vec4<f32> {
 }
 
 
+fn sampled_color(in: VertexOutput) -> vec4<f32> {
+    // Compute gradients before branching: one batch may mix fills and images.
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    if !enabled(in.flags, TEXTURED) { return in.color; }
+    let texel = textureSampleGrad(sprite_texture, sprite_sampler, in.uv, dx, dy);
+    // Only color glyphs supply RGB; atlas padding must not darken mask ink.
+    let rgb = select(in.color.rgb * texel.rgb, in.color.rgb, enabled(in.flags, GLYPH_ALPHA_MASK));
+    return vec4(rgb, in.color.a * texel.a);
+}
+
+// Glyphs and pixel-aligned rectangular images/fills need no shape evaluation.
 @fragment
 fn glyph_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-    let texel = textureSample(sprite_texture, sprite_sampler, in.uv);
-    // The pipeline blends straight alpha. Only color glyphs supply RGB;
-    // interpolating the atlas's black padding must not change mask ink.
-    let mask = enabled(in.flags, GLYPH_ALPHA_MASK);
-    let rgb = select(in.color.rgb * texel.rgb, in.color.rgb, mask);
-    let alpha = saturate(in.color.a * texel.a);
-    return ui_output(vec4(rgb, alpha));
+    let color = sampled_color(in);
+    return ui_output(vec4(color.rgb, saturate(color.a)));
 }
 

@@ -255,6 +255,7 @@ impl Plugin for UiRenderPlugin {
             .init_gpu_resource::<ui_filter_render::PreparedFilters>()
             .init_resource::<ExtractedUiNodes>()
             .init_resource::<ExtractedUiFilters>()
+            .init_resource::<ui_filter::CacheableFilterImages>()
             .init_resource::<ui_filter::ExtractedBackdropBlurs>()
             .init_resource::<ui_filter::ExtractedMaterialBounds>()
             .allow_ambiguous_resource::<ExtractedUiNodes>()
@@ -2278,6 +2279,61 @@ pub mod shader_flags {
     pub const DASHED_OUTLINE: u32 = 65536;
 }
 
+// Pixel-aligned quads already get exact rectangular coverage from the rasterizer.
+// Their clipped vertices retain UVs, just like glyphs. Fractional or transformed
+// edges stay on the shape path to preserve its coverage rules.
+fn simple_ui_quad(node: &ExtractedUiNode) -> bool {
+    let ExtractedUiItem::Node { node_type, rect, border, border_radius, .. } = &node.item else {
+        return true; // Glyphs
+    };
+    if *node_type != NodeType::Rect || *border != BorderRect::ZERO
+        || *border_radius != ResolvedBorderRadius::ZERO
+        || node.transform.matrix2 != Affine2::IDENTITY.matrix2
+    {
+        return false;
+    }
+    let half = rect.size() * 0.5;
+    let min = node.transform.translation - half;
+    let max = node.transform.translation + half;
+    min == min.round() && max == max.round()
+}
+
+#[test]
+fn ui_filter_simple_quad_requires_snapped_unadorned_geometry() {
+    let mut node = ExtractedUiNode {
+        z_order: 0.0,
+        image: AssetId::default(),
+        clip: None,
+        transform: Affine2::from_translation(Vec2::new(100.5, 50.0)),
+        item: ExtractedUiItem::Node {
+            color: LinearRgba::WHITE,
+            rect: Rect::new(0.0, 0.0, 201.0, 100.0),
+            atlas_scaling: None,
+            flip_x: false,
+            flip_y: false,
+            border_radius: ResolvedBorderRadius::ZERO,
+            border: BorderRect::ZERO,
+            node_type: NodeType::Rect,
+        },
+    };
+    assert!(simple_ui_quad(&node));
+    node.transform.translation.x += 0.25;
+    assert!(!simple_ui_quad(&node));
+    node.transform.translation.x -= 0.25;
+    node.transform.matrix2.x_axis.y = 0.1;
+    assert!(!simple_ui_quad(&node));
+    node.transform.matrix2.x_axis.y = 0.0;
+    for kind in [NodeType::Inverted, NodeType::Border(shader_flags::BORDER_ALL), NodeType::Triangle(UiTriangle::Up)] {
+        if let ExtractedUiItem::Node { node_type, .. } = &mut node.item { *node_type = kind; }
+        assert!(!simple_ui_quad(&node));
+    }
+    if let ExtractedUiItem::Node { node_type, border_radius, .. } = &mut node.item {
+        *node_type = NodeType::Rect;
+        border_radius.top_left = Vec2::splat(4.0);
+    }
+    assert!(!simple_ui_quad(&node));
+}
+
 pub fn queue_uinodes(
     extracted_uinodes: Res<ExtractedUiNodes>,
     ui_pipeline: Res<UiPipeline>,
@@ -2337,9 +2393,8 @@ pub fn queue_uinodes(
             continue;
         };
         for (render_entity, extracted_uinode) in extracted_sub_uinodes.iter() {
-            let pipeline = if matches!(extracted_uinode.item, ExtractedUiItem::Glyphs { .. }) {
+            let pipeline = if simple_ui_quad(extracted_uinode) {
                 *glyph_pipeline
-
             } else {
                 *shape_pipeline
             };

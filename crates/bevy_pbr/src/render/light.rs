@@ -234,14 +234,24 @@ pub const MAX_DIRECTIONAL_LIGHTS: usize = 1;
     feature = "webgpu"
 ))]
 pub const MAX_DIRECTIONAL_LIGHTS: usize = 10;
-#[cfg(any(
-    not(feature = "webgl"),
-    not(target_arch = "wasm32"),
-    feature = "webgpu"
-))]
 pub const MAX_CASCADES_PER_LIGHT: usize = 4;
-#[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-pub const MAX_CASCADES_PER_LIGHT: usize = 1;
+
+fn planar_shadow_array_layers(used: usize, gl: bool) -> usize {
+    if gl {
+        // wgpu GLES chooses TEXTURE_2D for one layer and a cube target for
+        // square textures with a multiple of six layers. Bind a 2D array instead.
+        let layers = used.max(2);
+        if layers.is_multiple_of(6) { layers + 1 } else { layers }
+    } else {
+        used.max(1)
+    }
+}
+
+#[test]
+fn planar_shadow_arrays_preserve_all_cascades_on_gl() {
+    assert_eq!([0, 1, 4, 5, 6, 12].map(|used| planar_shadow_array_layers(used, true)), [2, 2, 4, 5, 7, 13]);
+    assert_eq!([0, 1, 4, 5, 6, 12].map(|used| planar_shadow_array_layers(used, false)), [1, 1, 4, 5, 6, 12]);
+}
 
 pub const MAX_RECT_LIGHTS: usize = 8;
 
@@ -1193,20 +1203,18 @@ pub fn prepare_lights(
         .map(|(entity, _, _, _)| entity)
         .collect::<Vec<_>>();
 
-    #[cfg(any(
-        not(feature = "webgl"),
-        not(target_arch = "wasm32"),
-        feature = "webgpu"
-    ))]
-    let max_texture_array_layers = render_device.limits().max_texture_array_layers as usize;
+    let gl = cfg!(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")));
+    let mut max_texture_array_layers = render_device.limits().max_texture_array_layers as usize;
+    if gl && max_texture_array_layers.is_multiple_of(6) {
+        max_texture_array_layers -= 1;
+    }
     #[cfg(any(
         not(feature = "webgl"),
         not(target_arch = "wasm32"),
         feature = "webgpu"
     ))]
     let max_texture_cubes = max_texture_array_layers / 6;
-    #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-    let max_texture_array_layers = 1;
+
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
     let max_texture_cubes = 1;
 
@@ -1574,9 +1582,10 @@ pub fn prepare_lights(
                     .min(render_device.limits().max_texture_dimension_2d),
                 height: (directional_light_shadow_map.size as u32)
                     .min(render_device.limits().max_texture_dimension_2d),
-                depth_or_array_layers: (num_directional_cascades_enabled
-                    + spot_light_shadow_maps_count)
-                    .max(1) as u32,
+                depth_or_array_layers: planar_shadow_array_layers(
+                    num_directional_cascades_enabled + spot_light_shadow_maps_count,
+                    gl,
+                ) as u32,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1594,14 +1603,7 @@ pub fn prepare_lights(
             .create_view(&TextureViewDescriptor {
                 label: Some("directional_light_shadow_map_array_texture_view"),
                 format: None,
-                #[cfg(any(
-                    not(feature = "webgl"),
-                    not(target_arch = "wasm32"),
-                    feature = "webgpu"
-                ))]
                 dimension: Some(TextureViewDimension::D2Array),
-                #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-                dimension: Some(TextureViewDimension::D2),
                 usage: None,
                 aspect: TextureAspect::DepthOnly,
                 base_mip_level: 0,

@@ -9,7 +9,7 @@
 //!   45f564689fd99af851e5efbcfed447a56c8297fa8123f4558ed4e9d4e98ad749
 //! The two golden rows encode the decoded PNG pixels, not a CPU blur.
 
-use super::{Params, Slot, Step, Tasks, FULLSCREEN};
+use super::{FilterPass, Params, Slot, Step, Tasks, FULLSCREEN};
 use crate::{ExtractedUiFilters, UiFilterGroup};
 use bevy_color::Color;
 use bevy_ecs::entity::Entity;
@@ -56,6 +56,18 @@ fn pipeline(
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
+    effect_pipeline(device, layout, shader, format, blend, FilterPass::Replace)
+}
+
+fn effect_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+    pass: FilterPass,
+) -> wgpu::RenderPipeline {
+    let (entry, count) = pass.fragment();
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("drop-shadow regression pipeline"),
         layout: Some(layout),
@@ -74,13 +86,13 @@ fn pipeline(
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fragment"),
+            entry_point: Some(entry),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &vec![Some(wgpu::ColorTargetState {
                 format,
                 blend,
                 write_mask: wgpu::ColorWrites::ALL,
-            })],
+            }); count],
         }),
         multiview_mask: None,
         cache: None,
@@ -93,7 +105,7 @@ fn draw(
     layout: &wgpu::BindGroupLayout,
     pipeline: &wgpu::RenderPipeline,
     inputs: [&wgpu::TextureView; 3],
-    target: &wgpu::TextureView,
+    targets: &[&wgpu::TextureView],
     size: UVec2,
     params: &Params,
     scissor: Option<[u32; 4]>,
@@ -125,15 +137,15 @@ fn draw(
     });
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("drop-shadow regression pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: target,
+        color_attachments: &targets.iter().map(|view| Some(wgpu::RenderPassColorAttachment {
+            view,
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: if scissor.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
+                load: if scissor.is_some() && !params.is_intermediate() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
                 store: wgpu::StoreOp::Store,
             },
-        })],
+        })).collect::<Vec<_>>(),
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
@@ -394,7 +406,7 @@ fn css_drop_shadow_matches_wrench_right_edge_rgba() {
             }
         }
         upload(&queue, &source, &pixels);
-        upload(&queue, &backdrop, &[bg, bg, bg, 255].repeat(pixels.len() / 4));
+        upload(&queue, &final_image, &[bg, bg, bg, 255].repeat(pixels.len() / 4));
         let source_view = source.create_view(&Default::default());
         let mask0_view = mask0.create_view(&Default::default());
         let mask1_view = mask1.create_view(&Default::default());
@@ -411,10 +423,13 @@ fn css_drop_shadow_matches_wrench_right_edge_rgba() {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("drop-shadow regression encoder"),
         });
-        for pass in &tasks.groups[&0][0] {
+        let passes = &tasks.groups[&0][0];
+        draw(&device, &mut encoder, &layout, &final_pipeline, [&final_view; 3], &[&backdrop_view],
+            size, &Params::copy_backdrop(), passes.last().unwrap().scissor, None);
+        for pass in passes {
             let pipeline = if pass.target == Slot::Destination { &final_pipeline } else { &mask_pipeline };
             draw(&device, &mut encoder, &layout, pipeline, [view(pass.source), view(pass.secondary), &backdrop_view],
-                view(pass.target), pass.size, &pass.params, None, None);
+                &[view(pass.target)], pass.size, &pass.params, pass.scissor, None);
         }
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("drop-shadow regression readback"),
@@ -491,7 +506,7 @@ fn centered_contain_mask_composites_alpha_without_tinting_or_repeating() {
     let destination_view = destination.create_view(&Default::default());
     let mut encoder = device.create_command_encoder(&Default::default());
     draw(&device, &mut encoder, &layout, &pipeline, [&source_view, &mask_view, &source_view],
-        &destination_view, size, &pass.params.with_capture_origin(1, 1), Some(pass.scissor), None);
+        &[&destination_view], size, &pass.params.with_capture_origin(1, 1), Some(pass.scissor), None);
     let row_bytes = u64::from(size.x) * 4;
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("mask regression readback"), size: row_bytes * u64::from(size.y),
@@ -545,27 +560,28 @@ fn backdrop_blur_samples_color_outside_its_clip_and_preserves_rounded_corners() 
     let passes = backdrop_passes(&blur, viewport, viewport.min, bounds);
     let source = texture(&device, format, size);
     let scratch = texture(&device, format, passes.scratch_size);
-    let target = texture(&device, format, size);
+    let original = texture(&device, format, passes.scratch_size);
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     let pixels: Vec<_> = (0..100).flat_map(|i| if i % 10 < 6 { RED } else { BLUE }).collect();
     upload(&queue, &source, &pixels);
     let source_view = source.create_view(&Default::default());
     let scratch_view = scratch.create_view(&Default::default());
-    let target_view = target.create_view(&Default::default());
+    let original_view = original.create_view(&Default::default());
+    let capture = effect_pipeline(&device, &pipeline_layout, &shader, format, None, FilterPass::CaptureBackdrop);
     let pipeline = pipeline(&device, &pipeline_layout, &shader, format, None);
     let mut encoder = device.create_command_encoder(&Default::default());
-    draw(&device, &mut encoder, &layout, &pipeline, [&source_view; 3], &scratch_view,
+    draw(&device, &mut encoder, &layout, &capture, [&source_view; 3], &[&scratch_view, &original_view],
         passes.scratch_size, &passes.horizontal, None, None);
-    draw(&device, &mut encoder, &layout, &pipeline, [&scratch_view, &scratch_view, &source_view],
-        &target_view, size, &passes.composite, None, Some(&vertices));
+    draw(&device, &mut encoder, &layout, &pipeline, [&scratch_view, &scratch_view, &original_view],
+        &[&source_view], size, &passes.composite, Some(passes.scissor), Some(&vertices));
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("backdrop blur regression readback"), size: 256 * 10,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
     });
-    encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo {
+    encoder.copy_texture_to_buffer(source.as_image_copy(), wgpu::TexelCopyBufferInfo {
         buffer: &readback, layout: wgpu::TexelCopyBufferLayout { bytes_per_row: Some(256), ..Default::default() },
-    }, target.size());
+    }, source.size());
     queue.submit([encoder.finish()]);
     let slice = readback.slice(..);
     let (sender, receiver) = mpsc::channel();
@@ -628,16 +644,17 @@ fn composite_respects_rotated_and_polygon_ancestor_clips() {
             let pass = &tasks.image_masks[&0];
             (&pass.params, Some(pass.scissor))
         } else {
-            (&tasks.groups[&0][0][0].params, None)
+            let pass = &tasks.groups[&0][0][0];
+            (&pass.params, pass.scissor)
         };
         let pipeline = pipeline(&device, &pipeline_layout, &shader, format,
             masked.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
         let target = texture(&device, format, size);
-        if masked { upload(&queue, &target, &BLUE.repeat(64)); }
+        upload(&queue, &target, &BLUE.repeat(64));
         let view = target.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
         draw(&device, &mut encoder, &layout, &pipeline, [&source_view, &mask_view, &backdrop_view],
-            &view, size, params, scissor, Some(&tasks.clips[&0]));
+            &[&view], size, params, scissor, Some(&tasks.clips[&0]));
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("composite clip regression readback"), size: 32,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,

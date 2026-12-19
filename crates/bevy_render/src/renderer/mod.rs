@@ -332,7 +332,7 @@ pub async fn initialize_renderer(
 
     // Maybe get features and limits based on what is supported by the adapter/backend
     let mut features = wgpu::Features::empty();
-    let mut limits = options.limits.clone();
+    let mut limits = options.required_limits(adapter.limits());
     if matches!(options.priority, WgpuSettingsPriority::Functionality) {
         features = adapter.features();
         if adapter_info.device_type == DeviceType::DiscreteGpu {
@@ -342,8 +342,6 @@ pub async fn initialize_renderer(
             // integrated GPUs.
             features.remove(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         }
-
-        limits = adapter.limits();
     }
 
     features |= options.supported_optional_features(adapter.features());

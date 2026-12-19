@@ -248,7 +248,7 @@ impl PipelineCache {
         let mut global_shader_defs = Vec::new();
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
         {
-            global_shader_defs.push("NO_ARRAY_TEXTURES_SUPPORT".into());
+
             global_shader_defs.push("NO_CUBE_ARRAY_TEXTURES_SUPPORT".into());
             global_shader_defs.push("SIXTEEN_BYTE_ALIGNMENT".into());
         }

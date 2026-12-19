@@ -140,22 +140,21 @@ impl Default for CascadeShadowConfigBuilder {
         // Unreal Engine 5: maximum distance = 200.0
         // Godot: first cascade far bound = 10.0, maximum distance = 100.0
         Self {
-            // Currently only support one cascade in WebGL 2.
-            num_cascades: if cfg!(all(
-                feature = "webgl",
-                target_arch = "wasm32",
-                not(feature = "webgpu")
-            )) {
-                1
-            } else {
-                4
-            },
+            num_cascades: 4,
             minimum_distance: 0.1,
             maximum_distance: 150.0,
             first_cascade_far_bound: 10.0,
             overlap_proportion: 0.2,
         }
     }
+}
+
+#[test]
+fn default_directional_shadows_keep_a_high_resolution_near_cascade() {
+    let config = CascadeShadowConfigBuilder::default().build();
+    assert_eq!(config.bounds.len(), 4);
+    assert_eq!(config.bounds[0], 10.0);
+    assert!((config.bounds[3] - 150.0).abs() < 0.001);
 }
 
 impl From<CascadeShadowConfigBuilder> for CascadeShadowConfig {
